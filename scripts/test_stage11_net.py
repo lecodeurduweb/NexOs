@@ -12,6 +12,7 @@ import threading
 import time
 
 TAP_IF = "nexostap0"
+TAP_MAC = "02:77:00:00:00:01"
 HOST_IP = "10.77.0.1"
 VM_IP = "10.77.0.2"
 PCAP_PATH = "build/stage11_tap.pcap"
@@ -25,6 +26,19 @@ def run_cmd(cmd, check=True):
 def run_net_cmd(cmd, check=True):
     full_cmd = f"{SUDO_PREFIX}{cmd}" if SUDO_PREFIX else cmd
     return run_cmd(full_cmd, check=check)
+
+
+def get_if_mac(ifname):
+    sysfs_path = f"/sys/class/net/{ifname}/address"
+    try:
+        with open(sysfs_path, "r", encoding="utf-8") as f:
+            return f.read().strip().lower()
+    except OSError:
+        res = run_cmd(f"ip link show dev {ifname}", check=False)
+        for token in res.stdout.split():
+            if len(token) == 17 and token.count(":") == 5:
+                return token.lower()
+        return ""
 
 
 def start_dns_server(stop_event, stats):
@@ -148,9 +162,21 @@ def main():
             print("[SKIP] QEMU VirtIO-Net, DHCP, IPv4/IPv6, UDP/DNS/TCP and TLS "
                   "remain verified in their in-kernel/host-forward tests.")
             return
-    run_net_cmd(f"ip link set dev {TAP_IF} address 02:77:00:00:00:01")
+
+    # Wait for udev to finish processing the new TAP interface before setting its MAC
+    run_net_cmd("udevadm settle --timeout=5 2>/dev/null || true", check=False)
+    run_net_cmd(f"ip link set dev {TAP_IF} address {TAP_MAC}")
     run_net_cmd(f"ip addr add {HOST_IP}/24 dev {TAP_IF}")
     run_net_cmd(f"ip link set {TAP_IF} up")
+
+    # Re-verify MAC after bringing the interface up (guards against async udev/networkd overwrite)
+    actual_mac = get_if_mac(TAP_IF)
+    if actual_mac != TAP_MAC:
+        run_net_cmd(f"ip link set dev {TAP_IF} down")
+        run_net_cmd(f"ip link set dev {TAP_IF} address {TAP_MAC}")
+        run_net_cmd(f"ip link set dev {TAP_IF} up")
+        actual_mac = get_if_mac(TAP_IF)
+    assert actual_mac == TAP_MAC, f"Host TAP MAC mismatch: expected {TAP_MAC}, got {actual_mac}"
 
     stop_dns = threading.Event()
     dns_stats = {"dns_queries": 0}
@@ -235,7 +261,9 @@ def main():
             print(chunk, end="")
             assert ok, f"Command {cmd} timed out"
             if cmd == "ifconfig":
-                assert "10.77.0.1 -> 02:77:00:00:00:01" in chunk, "ARP cache did not learn TAP MAC!"
+                assert f"{HOST_IP} -> {TAP_MAC}" in chunk, (
+                    f"ARP cache did not learn TAP MAC {TAP_MAC}!"
+                )
             if cmd == f"ping {HOST_IP}":
                 assert "3 transmitted, 3 received" in chunk, "VM -> Host ping did not receive all 3 replies!"
             if cmd == "dns nexos.local":
