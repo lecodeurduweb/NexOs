@@ -28,6 +28,7 @@ Q8_BLOCK_ELEMS = 32
 Q8_BLOCK_BYTES = 36
 FLAG_TIED_CLS = 1 << 0
 FLAG_CRC32_INTEGRITY = 1 << 1
+KNOWN_FLAGS = FLAG_TIED_CLS | FLAG_CRC32_INTEGRITY
 
 GGUF_MAGIC = b"GGUF"
 GGML_TYPE_F32 = 0
@@ -153,13 +154,35 @@ def verify_nxm_file(path: str) -> dict[str, Any]:
         raise ValueError(f"Unsupported version: {ver}")
     if quant_type != QUANT_Q8_0:
         raise ValueError(f"Unsupported quant: {quant_type}")
-    if dim % 32 != 0 or hidden_dim % 32 != 0 or n_heads == 0 or dim % n_heads != 0:
-        raise ValueError("Invalid dim/hidden_dim/n_heads geometry")
+    if flags & ~KNOWN_FLAGS:
+        raise ValueError(f"Unknown flags set: {flags:#x}")
+    if not 4 <= vocab_size <= 65536:
+        raise ValueError("vocab_size out of range")
+    if not 0 < dim <= 8192 or dim % Q8_BLOCK_ELEMS != 0:
+        raise ValueError("dim must be in range and a multiple of 32")
+    if not 0 < hidden_dim <= 32768 or hidden_dim % Q8_BLOCK_ELEMS != 0:
+        raise ValueError("hidden_dim must be in range and a multiple of 32")
+    if not 0 < n_layers <= 64:
+        raise ValueError("n_layers out of range")
+    if n_heads == 0 or dim % n_heads != 0:
+        raise ValueError("dim must divide evenly by n_heads")
+    head_dim = dim // n_heads
+    if head_dim % 2 != 0:
+        raise ValueError("head_dim must be even for RoPE")
+    if n_kv_heads == 0 or n_heads % n_kv_heads != 0:
+        raise ValueError("n_heads must divide by n_kv_heads")
+    kv_dim = n_kv_heads * head_dim
+    if kv_dim % Q8_BLOCK_ELEMS != 0:
+        raise ValueError("kv_dim must be a multiple of 32")
+    if not 0 < max_seq <= 4096:
+        raise ValueError("max_seq out of range")
+    if not math.isfinite(rope_theta) or rope_theta <= 0.0:
+        raise ValueError("rope_theta must be finite and positive")
 
     actual_payload = data[NXM_HEADER_SIZE:]
+    if len(actual_payload) != payload_len:
+        raise ValueError(f"Payload length mismatch: got {len(actual_payload)}, header={payload_len}")
     if (flags & FLAG_CRC32_INTEGRITY) != 0:
-        if len(actual_payload) != payload_len:
-            raise ValueError(f"Payload length mismatch: got {len(actual_payload)}, header={payload_len}")
         actual_crc = zlib.crc32(actual_payload) & 0xFFFFFFFF
         if actual_crc != payload_crc:
             raise ValueError(f"CRC-32 mismatch: got {actual_crc:#010x}, expected {payload_crc:#010x}")

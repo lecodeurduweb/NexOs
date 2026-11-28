@@ -150,6 +150,9 @@ impl NxmModel {
                 NxmHeader::q8_matrix_bytes(hdr.vocab_size, dim),
             )?)
         };
+        if off != data.len() {
+            return Err(FormatError::InvalidHyperparams("unparsed trailing payload bytes"));
+        }
 
         // Precompute RoPE cos/sin table [max_seq, head_dim / 2]
         let half_hd = head_dim / 2;

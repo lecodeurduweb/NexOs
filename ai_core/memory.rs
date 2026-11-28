@@ -92,14 +92,19 @@ fn persist(entries: &[MemoryEntry]) -> bool {
     let mut blob = Vec::new();
     blob.extend_from_slice(MAGIC);
     blob.extend_from_slice(&VERSION.to_le_bytes());
-    blob.extend_from_slice(&(entries.len().min(MAX_ENTRIES) as u32).to_le_bytes());
+    blob.extend_from_slice(&[0u8; 4]); // entry count placeholder
     blob.extend_from_slice(&[0u8; 4]); // CRC placeholder
     let count = entries.len().min(MAX_ENTRIES);
+    let mut encoded_entries = Vec::new();
     for entry in &entries[entries.len().saturating_sub(count)..] {
         if let Some(encoded) = encode(entry) {
-            blob.extend_from_slice(&(encoded.len() as u16).to_le_bytes());
-            blob.extend_from_slice(&encoded);
+            encoded_entries.push(encoded);
         }
+    }
+    blob[8..12].copy_from_slice(&(encoded_entries.len() as u32).to_le_bytes());
+    for encoded in encoded_entries {
+        blob.extend_from_slice(&(encoded.len() as u16).to_le_bytes());
+        blob.extend_from_slice(&encoded);
     }
     let crc = crc32(&blob[16..]);
     blob[12..16].copy_from_slice(&crc.to_le_bytes());
@@ -107,6 +112,10 @@ fn persist(entries: &[MemoryEntry]) -> bool {
 }
 
 pub fn push(kind: &str, agent: &str, text: &str) {
+    // Reject entries that cannot be serialized so memory state and persisted state agree.
+    if kind.len() > 32 || agent.len() > 32 || text.len() > MAX_TEXT {
+        return;
+    }
     let mut state = MEMORY.lock();
     if state.entries.len() >= MAX_ENTRIES {
         state.entries.remove(0);
