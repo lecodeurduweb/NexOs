@@ -530,6 +530,7 @@ pub fn self_test_mock() -> Result<(), NetError> {
     let rx_pa = genet.rx_bufs[0];
     unsafe {
         core::ptr::copy_nonoverlapping(tx_pkt.as_ptr(), rx_pa as *mut u8, 64);
+        crate::arch::mmu::dcache_clean_range(rx_pa as usize, 64);
         write_volatile(
             (base + RDMA_OFF) as *mut GenetDmaDesc,
             GenetDmaDesc {
