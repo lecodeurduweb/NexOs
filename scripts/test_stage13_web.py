@@ -76,6 +76,24 @@ def basic_auth(user, pw):
     return {"Authorization": f"Basic {tok}"}
 
 
+def wait_for_markers(fd, markers, timeout=45.0):
+    buf = b""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            if all(m in buf for m in markers):
+                return buf
+    return buf
+
+
 def main():
     # Start from a clean unprovisioned FAT32 disk image
     subprocess.run(["python3", "scripts/mk_test_disk.py"], check=True)
@@ -84,20 +102,24 @@ def main():
     proc = subprocess.Popen(["./run.sh"], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
     os.close(slave)
 
-    buf = b""
-    deadline = time.time() + 30.0
     try:
-        while time.time() < deadline:
-            r, _, _ = select.select([master], [], [], 0.1)
-            if r:
-                buf += os.read(master, 4096)
-                if b"HTTPS TLS 1.3 Admin server listening on TCP :443" in buf:
-                    break
-        assert b"HTTP/1.1 Admin server listening on TCP :80" in buf, "Web admin HTTP :80 did not start!"
-        assert b"HTTPS TLS 1.3 Admin server listening on TCP :443" in buf, "Web admin HTTPS :443 did not start!"
+        buf = wait_for_markers(
+            master,
+            [
+                b"HTTP/1.1 Admin server listening on TCP :80",
+                b"HTTPS TLS 1.3 Admin server listening on TCP :443",
+            ],
+            timeout=45.0,
+        )
+        uart_text = buf.decode("utf-8", errors="replace")
+        assert b"HTTP/1.1 Admin server listening on TCP :80" in buf, (
+            f"Web admin HTTP :80 did not start!\n--- UART ---\n{uart_text}"
+        )
+        assert b"HTTPS TLS 1.3 Admin server listening on TCP :443" in buf, (
+            f"Web admin HTTPS :443 did not start!\n--- UART ---\n{uart_text}"
+        )
         time.sleep(0.25)
 
-        uart_text = buf.decode("utf-8", errors="replace")
         m = re.search(r"one-time setup token=([0-9a-f]{24})", uart_text)
         assert m, f"Expected first-boot CSPRNG setup token on UART!\n{uart_text}"
         setup_token = m.group(1)
@@ -379,18 +401,20 @@ def main():
     master2, slave2 = pty.openpty()
     proc2 = subprocess.Popen(["./run.sh"], stdin=slave2, stdout=slave2, stderr=slave2, close_fds=True)
     os.close(slave2)
-    buf2 = b""
     try:
-        deadline2 = time.time() + 30.0
-        while time.time() < deadline2:
-            r, _, _ = select.select([master2], [], [], 0.1)
-            if r:
-                buf2 += os.read(master2, 4096)
-                if b"HTTPS TLS 1.3 Admin server listening on TCP :443" in buf2:
-                    break
-        assert b"HTTPS TLS 1.3 Admin server listening on TCP :443" in buf2, "Rebooted QEMU did not start HTTPS!"
-        time.sleep(0.25)
+        buf2 = wait_for_markers(
+            master2,
+            [
+                b"HTTP/1.1 Admin server listening on TCP :80",
+                b"HTTPS TLS 1.3 Admin server listening on TCP :443",
+            ],
+            timeout=45.0,
+        )
         uart2 = buf2.decode("utf-8", errors="replace")
+        assert b"HTTPS TLS 1.3 Admin server listening on TCP :443" in buf2, (
+            f"Rebooted QEMU did not start HTTPS!\n--- UART ---\n{uart2}"
+        )
+        time.sleep(0.25)
         assert "db_loaded=true" in uart2, f"Expected db_loaded=true on reboot!\n{uart2}"
         assert "setup locked" in uart2, f"Expected credential store setup locked on reboot!\n{uart2}"
         assert "one-time setup token=" not in uart2, "Rebooted provisioned disk must NOT emit setup token!"
@@ -424,4 +448,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
