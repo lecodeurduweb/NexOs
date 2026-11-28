@@ -55,6 +55,7 @@ print("RPi4 SD MBR + FAT32 layout verified (KERNEL8.IMG, CONFIG.TXT, CMDLINE.TXT
 '""",
     )
     run_step("2. Create GPT + FAT32 test disk image", "python3 scripts/mk_test_disk.py build/test_disk.img")
+    run_step("2a. Repeat FAT32/VirtIO writeback sync across QEMU boots", "python3 scripts/test_fat32_sync.py")
     run_step(
         "2b. Verify convert_to_nxm.py Offline Converter + CRC-32 Verification",
         """python3 -c '
@@ -81,10 +82,12 @@ with tempfile.TemporaryDirectory() as td:
     # Also test llama2.c raw binary conversion
     l2p = os.path.join(td, "l2c.bin")
     l2_out = os.path.join(td, "l2c.nxm")
+    tokp = os.path.join(td, "tokenizer.json")
+    with open(tokp, "w") as f: json.dump([["<pad>", -10.0], ["<bos>", -10.0], ["<eos>", -10.0], ["ok", 1.0]], f)
     hdr = struct.pack("<7i", 32, 64, 1, 2, 2, 4, 16)
     n_f = (4 * 32) + 32 + 4 * (32 * 32) + 32 + 2 * (64 * 32) + (32 * 64) + 32
     with open(l2p, "wb") as f: f.write(hdr + struct.pack(f"<{n_f}f", *([0.05] * n_f)))
-    subprocess.run(["python3", "scripts/convert_to_nxm.py", "-i", l2p, "-o", l2_out, "--format", "llama2c"], check=True)
+    subprocess.run(["python3", "scripts/convert_to_nxm.py", "-i", l2p, "-o", l2_out, "--format", "llama2c", "--tokenizer", tokp], check=True)
     vout2 = subprocess.check_output(["python3", "scripts/convert_to_nxm.py", "--verify", l2_out], text=True)
     assert json.loads(vout2)["crc32_verified"] is True
 print("convert_to_nxm.py (JSON + llama2.c + CRC-32 --verify) passed!")

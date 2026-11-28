@@ -15,6 +15,7 @@ mod arena_vec;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::filesystem::vfs;
@@ -42,6 +43,39 @@ struct AiCoreState {
     last_tokens_per_sec_x100: u64,
     total_inferences: u64,
 }
+
+const MAX_CHAT_CONVERSATIONS: usize = 8;
+const MAX_CHAT_TURNS: usize = 6;
+const MAX_CHAT_CONTEXT_BYTES: usize = 4096;
+const MAX_STORED_CHAT_TEXT_BYTES: usize = 1024;
+
+struct ChatTurn {
+    user: String,
+    assistant: String,
+}
+
+struct ChatConversation {
+    id: u64,
+    owner: String,
+    turns: Vec<ChatTurn>,
+    last_used_ms: u64,
+}
+
+struct ChatState {
+    next_id: u64,
+    conversations: Vec<ChatConversation>,
+}
+
+impl ChatState {
+    const fn new() -> Self {
+        Self {
+            next_id: 1,
+            conversations: Vec::new(),
+        }
+    }
+}
+
+static CHAT_STATE: Mutex<ChatState> = Mutex::new(ChatState::new());
 
 impl AiCoreState {
     const fn new() -> Self {
@@ -77,6 +111,105 @@ pub struct AiStatus {
 static AI_STATE: Mutex<AiCoreState> = Mutex::new(AiCoreState::new());
 static AI_READY: AtomicBool = AtomicBool::new(false);
 
+pub struct ChatResult {
+    pub conversation_id: u64,
+    pub inference: InferResult,
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    let mut end = text.len().min(max_bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    String::from(&text[..end])
+}
+
+fn build_chat_prompt(turns: &[ChatTurn], prompt: &str) -> String {
+    let mut context = format!("user: {} assistant:", prompt);
+    for turn in turns.iter().rev() {
+        let previous = format!("user: {} assistant: {} ", turn.user, turn.assistant);
+        if previous.len().saturating_add(context.len()) > MAX_CHAT_CONTEXT_BYTES {
+            break;
+        }
+        context = format!("{}{}", previous, context);
+    }
+    context
+}
+
+/// Run a model-backed chat turn and retain a bounded, user-owned in-memory history.
+pub fn chat(
+    owner: &str,
+    conversation_id: Option<u64>,
+    prompt: &str,
+    max_tokens: usize,
+) -> Result<ChatResult, &'static str> {
+    if owner.is_empty() || owner.len() > 64 {
+        return Err("Invalid chat owner");
+    }
+    if prompt.is_empty() || prompt.len() > 1024 {
+        return Err("Prompt must be between 1 and 1024 bytes");
+    }
+
+    let mut state = CHAT_STATE.lock();
+    let (index, created) = if let Some(id) = conversation_id {
+        let index = state
+            .conversations
+            .iter()
+            .position(|c| c.id == id && c.owner == owner)
+            .ok_or("Conversation not found")?;
+        (index, false)
+    } else {
+        if state.conversations.len() == MAX_CHAT_CONVERSATIONS {
+            let oldest = state
+                .conversations
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, c)| c.last_used_ms)
+                .map(|(index, _)| index)
+                .ok_or("Conversation state unavailable")?;
+            state.conversations.remove(oldest);
+        }
+        let id = state.next_id;
+        state.next_id = state
+            .next_id
+            .checked_add(1)
+            .ok_or("Conversation id space exhausted")?;
+        state.conversations.push(ChatConversation {
+            id,
+            owner: String::from(owner),
+            turns: Vec::new(),
+            last_used_ms: crate::arch::timer::uptime_ms(),
+        });
+        (state.conversations.len() - 1, true)
+    };
+
+    let context = build_chat_prompt(&state.conversations[index].turns, prompt);
+    let inference = match infer(&context, max_tokens.clamp(1, 64), 0, 1) {
+        Ok(result) => result,
+        Err(error) => {
+            if created {
+                state.conversations.remove(index);
+            }
+            return Err(error);
+        }
+    };
+
+    let conversation = &mut state.conversations[index];
+    conversation.turns.push(ChatTurn {
+        user: truncate_utf8(prompt, MAX_STORED_CHAT_TEXT_BYTES),
+        assistant: truncate_utf8(&inference.output, MAX_STORED_CHAT_TEXT_BYTES),
+    });
+    if conversation.turns.len() > MAX_CHAT_TURNS {
+        conversation.turns.remove(0);
+    }
+    conversation.last_used_ms = crate::arch::timer::uptime_ms();
+
+    Ok(ChatResult {
+        conversation_id: conversation.id,
+        inference,
+    })
+}
+
 pub fn effective_budget_bytes(configured_ceiling: usize) -> usize {
     let arena = ai_arena::stats();
     let arena_cap = arena
@@ -97,6 +230,10 @@ fn effective_heap_budget_bytes() -> usize {
 
 pub fn init() {
     memory::init();
+    if let Err(e) = tokenizer::NxmTokenizer::self_test() {
+        klog!(LogLevel::Error, "ai", "Tokenizer self-test failed: {}", e);
+        return;
+    }
     match tensor::self_test() {
         Ok(()) => {
             klog!(
@@ -312,7 +449,7 @@ pub fn infer(
     }
     let mut st = AI_STATE.lock();
     let mdl = st.model.as_mut().ok_or("No .nxm model loaded")?;
-    let res = mdl.generate(prompt, max_tokens.clamp(1, 64), temp_x100, top_k, |_| {});
+    let res = mdl.generate(prompt, max_tokens.clamp(1, 64), temp_x100, top_k, |_| {})?;
     st.last_tokens_per_sec_x100 = res.tokens_per_sec_x100;
     st.total_inferences += 1;
     Ok(res)

@@ -322,11 +322,50 @@ def main():
             f"{sbase}/api/v1/ai/chat",
             method="POST",
             headers=bearer,
-            data=json.dumps({"prompt": "check network"}).encode(),
+            data=json.dumps({"prompt": "nexos status", "max_tokens": 1}).encode(),
         )
         assert code == 200
         chat = json.loads(body)
-        assert chat["agent"] == "network" and chat["llm_required_for_natural_language"] is True
+        assert chat["mode"] == "model_inference"
+        assert chat["generated_tokens"] == 1 and chat["output"].startswith(" arm64")
+        conversation_id = chat["conversation_id"]
+
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/chat",
+            method="POST",
+            headers=bearer,
+            data=json.dumps(
+                {"prompt": "status", "conversation_id": conversation_id, "max_tokens": 8}
+            ).encode(),
+        )
+        assert code == 200
+        followup = json.loads(body)
+        assert followup["conversation_id"] == conversation_id
+        assert followup["mode"] == "model_inference" and followup["generated_tokens"] > 0
+
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/chat",
+            method="POST",
+            headers=bearer,
+            data=json.dumps({"prompt": "status", "max_tokens": -1}).encode(),
+        )
+        assert code == 400 and json.loads(body)["error"] == "invalid_max_tokens"
+
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/chat",
+            method="POST",
+            headers=bearer,
+            data=json.dumps({"prompt": "?"}).encode(),
+        )
+        assert code == 422 and json.loads(body)["error"] == "unsupported_input"
+
+        code, _ = https_req(
+            f"{sbase}/api/v1/ai/chat",
+            method="POST",
+            headers=bearer,
+            data=json.dumps({"prompt": "x" * 1025}).encode(),
+        )
+        assert code == 400
 
         code, body = https_req(f"{sbase}/api/v1/ai/memory", headers=bearer)
         assert code == 200
@@ -364,6 +403,19 @@ def main():
         assert code == 403
         code, body = https_req(f"{sbase}/api/v1/ai/unload", method="POST", headers=bearer)
         assert code == 200 and json.loads(body)["was_loaded"] is True
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/chat",
+            method="POST",
+            headers=bearer,
+            data=json.dumps({"prompt": "nexos status"}).encode(),
+        )
+        assert code == 503 and json.loads(body)["error"] == "model_unavailable"
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/load?path=/disk/MODEL.NXM",
+            method="POST",
+            headers=bearer,
+        )
+        assert code == 200 and json.loads(body)["loaded"] is True
         code, body = https_req(f"{sbase}/api/v1/ai/load?path=/disk/BAD.GGF", method="POST", headers=bearer)
         assert code == 400 and "GGUF" in body, f"Expected GGUF rejection, got {code}: {body}"
         code, body = https_req(f"{sbase}/api/v1/ai/load?path=/disk/CORRUPT.NXM", method="POST", headers=bearer)

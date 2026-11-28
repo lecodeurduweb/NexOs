@@ -14,6 +14,7 @@ pub const Q8_BLOCK_BYTES: usize = 36; // 4B f32 scale + 32B i8 weights
 
 pub const FLAG_TIED_CLS: u32 = 1 << 0;
 pub const FLAG_CRC32_INTEGRITY: u32 = 1 << 1;
+const KNOWN_FLAGS: u32 = FLAG_TIED_CLS | FLAG_CRC32_INTEGRITY;
 
 #[derive(Clone, Debug)]
 pub struct NxmHeader {
@@ -131,9 +132,20 @@ impl NxmHeader {
         let flags = rd_u32(data, 44)?;
         let payload_crc32 = rd_u32(data, 48)?;
         let payload_len = rd_u64(data, 52)?;
+        let reserved = rd_u32(data, 60)?;
 
         if quant_type != QUANT_Q8_0 {
             return Err(FormatError::UnsupportedQuant(quant_type));
+        }
+        if flags & !KNOWN_FLAGS != 0 || reserved != 0 {
+            return Err(FormatError::InvalidHyperparams(
+                "unknown flags or nonzero reserved header bytes",
+            ));
+        }
+        if flags & FLAG_CRC32_INTEGRITY == 0 {
+            return Err(FormatError::InvalidHyperparams(
+                "CRC-32 integrity flag is required",
+            ));
         }
         if vocab_size < 4 || vocab_size > 65536 {
             return Err(FormatError::InvalidHyperparams("vocab_size out of range"));
@@ -172,6 +184,12 @@ impl NxmHeader {
             return Err(FormatError::InvalidHyperparams("payload length mismatch"));
         }
 
+        if !rope_theta.is_finite() || rope_theta <= 0.0 {
+            return Err(FormatError::InvalidHyperparams(
+                "rope_theta must be finite and positive",
+            ));
+        }
+
         Ok(Self {
             version,
             vocab_size,
@@ -182,7 +200,7 @@ impl NxmHeader {
             n_kv_heads,
             max_seq,
             quant_type,
-            rope_theta: if rope_theta > 0.0 { rope_theta } else { 10000.0 },
+            rope_theta,
             flags,
             payload_crc32,
             payload_len,

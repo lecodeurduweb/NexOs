@@ -1,7 +1,6 @@
 //! Greedy Longest-Match + Byte-Fallback Tokenizer for `.nxm` Models.
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::TryInto;
 
@@ -22,6 +21,8 @@ struct VocabEntry {
 pub struct NxmTokenizer {
     vocab: Vec<VocabEntry>,
     byte_tokens: Vec<Option<usize>>,
+    token_order: Vec<usize>,
+    first_byte_offsets: [usize; 257],
 }
 
 impl NxmTokenizer {
@@ -38,6 +39,8 @@ impl NxmTokenizer {
             .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
         let mut estimated_bytes = entry_bytes
             .checked_add(256 * core::mem::size_of::<Option<usize>>())
+            .and_then(|n| n.checked_add(vocab_size * core::mem::size_of::<usize>()))
+            .and_then(|n| n.checked_add(257 * core::mem::size_of::<usize>()))
             .and_then(|n| n.checked_add(128))
             .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
         if estimated_bytes > heap_budget_bytes {
@@ -65,6 +68,11 @@ impl NxmTokenizer {
                 return Err(FormatError::InvalidHyperparams("token score must be finite"));
             }
             let text_len = u16::from_le_bytes(header[4..6].try_into().unwrap()) as usize;
+            if text_len == 0 || text_len > 256 {
+                return Err(FormatError::InvalidHyperparams(
+                    "token length must be between 1 and 256 bytes",
+                ));
+            }
             let token_bytes = text_len
                 .checked_mul(4)
                 .and_then(|n| n.checked_add(128))
@@ -95,7 +103,39 @@ impl NxmTokenizer {
             });
         }
 
-        Ok((Self { vocab, byte_tokens }, estimated_bytes))
+        let tokenizer = Self::with_index(vocab, byte_tokens)?;
+        Ok((tokenizer, estimated_bytes))
+    }
+
+    fn with_index(
+        vocab: Vec<VocabEntry>,
+        byte_tokens: Vec<Option<usize>>,
+    ) -> Result<Self, FormatError> {
+        let mut token_order = Vec::new();
+        token_order
+            .try_reserve_exact(vocab.len().saturating_sub(3))
+            .map_err(|_| FormatError::HeapAllocation)?;
+        token_order.extend(3..vocab.len());
+        token_order.sort_unstable_by_key(|&id| vocab[id].bytes[0]);
+
+        let mut first_byte_offsets = [0usize; 257];
+        let mut cursor = 0usize;
+        for byte in 0..256 {
+            first_byte_offsets[byte] = cursor;
+            while cursor < token_order.len()
+                && vocab[token_order[cursor]].bytes[0] as usize == byte
+            {
+                cursor += 1;
+            }
+        }
+        first_byte_offsets[256] = cursor;
+
+        Ok(Self {
+            vocab,
+            byte_tokens,
+            token_order,
+            first_byte_offsets,
+        })
     }
 
     pub fn estimated_heap_bytes(
@@ -142,7 +182,7 @@ impl NxmTokenizer {
     #[inline(never)]
     pub fn parse(data: &[u8], off: &mut usize, vocab_size: usize) -> Result<Self, FormatError> {
         let mut vocab = Vec::with_capacity(vocab_size);
-        let mut byte_tokens = vec![None; 256];
+        let mut byte_tokens = alloc::vec![None; 256];
 
         for id in 0..vocab_size {
             let score_b: [u8; 4] = data
@@ -177,7 +217,7 @@ impl NxmTokenizer {
             });
         }
 
-        Ok(Self { vocab, byte_tokens })
+        Self::with_index(vocab, byte_tokens)
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -186,7 +226,7 @@ impl NxmTokenizer {
 
     /// Encode UTF-8 text into token IDs using longest-match over `.nxm` vocabulary
     /// (with byte fallback). Special tokens 0..3 are never matched from prompt text.
-    pub fn encode(&self, prompt: &str, add_bos: bool) -> Vec<usize> {
+    pub fn encode(&self, prompt: &str, add_bos: bool) -> Result<Vec<usize>, &'static str> {
         self.encode_limited(prompt, add_bos, usize::MAX)
     }
 
@@ -195,46 +235,63 @@ impl NxmTokenizer {
         prompt: &str,
         add_bos: bool,
         max_tokens: usize,
-    ) -> Vec<usize> {
-        let mut ids = Vec::with_capacity(max_tokens.min(prompt.len().saturating_add(1)));
-        if add_bos && self.vocab.len() > TOKEN_BOS && ids.len() < max_tokens {
+    ) -> Result<Vec<usize>, &'static str> {
+        if max_tokens == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut input = Vec::with_capacity(prompt.len().saturating_add(1));
+        input.push(b' ');
+        input.extend_from_slice(prompt.as_bytes());
+        let mut best_score = alloc::vec![f64::NEG_INFINITY; input.len() + 1];
+        let mut previous_pos = alloc::vec![usize::MAX; input.len() + 1];
+        let mut previous_token = alloc::vec![usize::MAX; input.len() + 1];
+        best_score[0] = 0.0;
+
+        for pos in 0..input.len() {
+            if !best_score[pos].is_finite() {
+                continue;
+            }
+            let byte = input[pos] as usize;
+            for slot in self.first_byte_offsets[byte]..self.first_byte_offsets[byte + 1] {
+                let id = self.token_order[slot];
+                let entry = &self.vocab[id];
+                let end = pos.saturating_add(entry.bytes.len());
+                if end > input.len() || input[pos..end] != entry.bytes {
+                    continue;
+                }
+                let score = best_score[pos] + entry.score as f64;
+                if score > best_score[end] {
+                    best_score[end] = score;
+                    previous_pos[end] = pos;
+                    previous_token[end] = id;
+                }
+            }
+        }
+
+        if !best_score[input.len()].is_finite() {
+            return Err("Prompt contains bytes unsupported by the model tokenizer");
+        }
+
+        let mut encoded = Vec::new();
+        let mut pos = input.len();
+        while pos > 0 {
+            let id = previous_token[pos];
+            let prev = previous_pos[pos];
+            if id == usize::MAX || prev >= pos {
+                return Err("Model tokenizer produced an invalid segmentation");
+            }
+            encoded.push(id);
+            pos = prev;
+        }
+        encoded.reverse();
+
+        let mut ids = Vec::with_capacity(max_tokens.min(encoded.len().saturating_add(1)));
+        if add_bos && self.vocab.len() > TOKEN_BOS {
             ids.push(TOKEN_BOS);
         }
-        let bytes = prompt.as_bytes();
-        let mut pos = 0usize;
-        while pos < bytes.len() && ids.len() < max_tokens {
-            let mut best_id: Option<usize> = None;
-            let mut best_len = 0usize;
-            let mut best_score = f32::NEG_INFINITY;
-
-            for (id, entry) in self.vocab.iter().enumerate().skip(3) {
-                let elen = entry.bytes.len();
-                if elen == 0 || pos + elen > bytes.len() {
-                    continue;
-                }
-                if elen < best_len {
-                    continue;
-                }
-                if &bytes[pos..pos + elen] == entry.bytes.as_slice() {
-                    if elen > best_len || entry.score > best_score {
-                        best_id = Some(id);
-                        best_len = elen;
-                        best_score = entry.score;
-                    }
-                }
-            }
-
-            if let Some(id) = best_id {
-                ids.push(id);
-                pos += best_len;
-            } else if let Some(bid) = self.byte_tokens[bytes[pos] as usize] {
-                ids.push(bid);
-                pos += 1;
-            } else {
-                pos += 1;
-            }
-        }
-        ids
+        ids.extend(encoded.into_iter().take(max_tokens.saturating_sub(ids.len())));
+        Ok(ids)
     }
 
     pub fn decode_token(&self, id: usize) -> &str {
@@ -243,5 +300,51 @@ impl NxmTokenizer {
         } else {
             &self.vocab[id].text
         }
+    }
+
+    pub fn decode_bytes(&self, id: usize) -> &[u8] {
+        if id <= TOKEN_EOS {
+            &[]
+        } else {
+            self.vocab
+                .get(id)
+                .map(|entry| entry.bytes.as_slice())
+                .unwrap_or(&[])
+        }
+    }
+
+    pub fn self_test() -> Result<(), &'static str> {
+        let entries = [
+            ("<pad>", -10.0),
+            ("<bos>", -10.0),
+            ("<eos>", -10.0),
+            (" a", -1.0),
+            ("b", -2.0),
+            (" ab", -0.5),
+            (" ", -2.0),
+            ("a", -5.0),
+        ];
+        let vocab = entries
+            .iter()
+            .map(|(text, score)| VocabEntry {
+                text: String::from(*text),
+                bytes: Vec::from(text.as_bytes()),
+                score: *score,
+            })
+            .collect();
+        let mut byte_tokens = alloc::vec![None; 256];
+        byte_tokens[b'b' as usize] = Some(4);
+        let tokenizer = Self::with_index(vocab, byte_tokens)
+            .map_err(|_| "Tokenizer self-test allocation failed")?;
+        if tokenizer.encode_limited("ab", true, 8)? != [TOKEN_BOS, 5] {
+            return Err("Tokenizer Viterbi segmentation check failed");
+        }
+        if tokenizer.encode_limited("z", true, 8).is_ok() {
+            return Err("Tokenizer accepted an unsupported input byte");
+        }
+        if tokenizer.decode_bytes(5) != b" ab" {
+            return Err("Tokenizer decode check failed");
+        }
+        Ok(())
     }
 }

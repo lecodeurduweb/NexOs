@@ -14,13 +14,46 @@ use super::format::{
 };
 use super::arena_vec::ArenaVec;
 use super::tensor::{dequant_row_q8_0, dot_f32, gemv_q8_0, powf, rmsnorm, siluf, sin_cos_f32, softmax};
-use super::tokenizer::{NxmTokenizer, TOKEN_EOS};
+use super::tokenizer::{NxmTokenizer, TOKEN_BOS, TOKEN_EOS, TOKEN_PAD};
 use crate::filesystem::vfs::VfsFileReader;
 
 struct NxmPayloadReader<'a> {
     reader: &'a mut dyn VfsFileReader,
     crc32: u32,
     bytes_read: usize,
+}
+
+fn append_utf8_lossy(output: &mut String, pending: &mut Vec<u8>, bytes: &[u8], flush: bool) {
+    pending.extend_from_slice(bytes);
+    loop {
+        match core::str::from_utf8(pending) {
+            Ok(text) => {
+                output.push_str(text);
+                pending.clear();
+                return;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if valid > 0 {
+                    if let Ok(text) = core::str::from_utf8(&pending[..valid]) {
+                        output.push_str(text);
+                    }
+                    pending.drain(..valid);
+                    continue;
+                }
+                if let Some(invalid_len) = error.error_len() {
+                    output.push('\u{FFFD}');
+                    pending.drain(..invalid_len);
+                    continue;
+                }
+                if flush {
+                    output.push('\u{FFFD}');
+                    pending.clear();
+                }
+                return;
+            }
+        }
+    }
 }
 
 impl NxmPayloadReader<'_> {
@@ -91,12 +124,22 @@ pub struct NxmModel {
     rng_state: u64,
 }
 
-fn read_bytes(
+fn read_q8_matrix(
     reader: &mut NxmPayloadReader<'_>,
-    len: usize,
+    rows: usize,
+    cols: usize,
 ) -> Result<ArenaVec<u8>, FormatError> {
+    let len = NxmHeader::q8_matrix_bytes(rows, cols);
     let mut result = ArenaVec::zeroed(len).map_err(FormatError::ArenaAllocation)?;
     reader.read_exact(&mut result)?;
+    for block in result.chunks_exact(Q8_BLOCK_BYTES) {
+        let scale = f32::from_le_bytes(block[..4].try_into().unwrap());
+        if !scale.is_finite() || scale < 0.0 {
+            return Err(FormatError::InvalidHyperparams(
+                "Q8_0 block scales must be finite and nonnegative",
+            ));
+        }
+    }
     Ok(result)
 }
 
@@ -115,7 +158,13 @@ fn read_f32_vec(
             .iter_mut()
             .zip(bytes.chunks_exact(4))
         {
-            *dst = f32::from_le_bytes(chunk.try_into().unwrap());
+            let value = f32::from_le_bytes(chunk.try_into().unwrap());
+            if !value.is_finite() {
+                return Err(FormatError::InvalidHyperparams(
+                    "RMSNorm weights must be finite",
+                ));
+            }
+            *dst = value;
         }
         offset += elems;
     }
@@ -169,10 +218,7 @@ impl NxmModel {
         let head_dim = hdr.head_dim();
         let tied_cls = (hdr.flags & FLAG_TIED_CLS) != 0;
 
-        let tok_emb = read_bytes(
-            &mut payload,
-            NxmHeader::q8_matrix_bytes(hdr.vocab_size, dim),
-        )?;
+        let tok_emb = read_q8_matrix(&mut payload, hdr.vocab_size, dim)?;
 
         let mut layers = Vec::new();
         layers
@@ -184,14 +230,14 @@ impl NxmModel {
             .map_err(|_| FormatError::HeapAllocation)?;
         for _ in 0..hdr.n_layers {
             let rms_att = read_f32_vec(&mut payload, dim)?;
-            let wq = read_bytes(&mut payload, NxmHeader::q8_matrix_bytes(dim, dim))?;
-            let wk = read_bytes(&mut payload, NxmHeader::q8_matrix_bytes(kv_dim, dim))?;
-            let wv = read_bytes(&mut payload, NxmHeader::q8_matrix_bytes(kv_dim, dim))?;
-            let wo = read_bytes(&mut payload, NxmHeader::q8_matrix_bytes(dim, dim))?;
+            let wq = read_q8_matrix(&mut payload, dim, dim)?;
+            let wk = read_q8_matrix(&mut payload, kv_dim, dim)?;
+            let wv = read_q8_matrix(&mut payload, kv_dim, dim)?;
+            let wo = read_q8_matrix(&mut payload, dim, dim)?;
             let rms_ffn = read_f32_vec(&mut payload, dim)?;
-            let w1 = read_bytes(&mut payload, NxmHeader::q8_matrix_bytes(hidden, dim))?;
-            let w2 = read_bytes(&mut payload, NxmHeader::q8_matrix_bytes(dim, hidden))?;
-            let w3 = read_bytes(&mut payload, NxmHeader::q8_matrix_bytes(hidden, dim))?;
+            let w1 = read_q8_matrix(&mut payload, hidden, dim)?;
+            let w2 = read_q8_matrix(&mut payload, dim, hidden)?;
+            let w3 = read_q8_matrix(&mut payload, hidden, dim)?;
             layers.push(LayerWeights {
                 rms_att,
                 wq,
@@ -215,10 +261,7 @@ impl NxmModel {
         let w_cls = if tied_cls {
             None
         } else {
-            Some(read_bytes(
-                &mut payload,
-                NxmHeader::q8_matrix_bytes(hdr.vocab_size, dim),
-            )?)
+            Some(read_q8_matrix(&mut payload, hdr.vocab_size, dim)?)
         };
         if payload.bytes_read as u64 != hdr.payload_len {
             return Err(FormatError::InvalidHyperparams("unexpected trailing model data"));
@@ -388,9 +431,12 @@ impl NxmModel {
 
     fn sample_next(&mut self, temp_x100: u32, top_k: usize) -> usize {
         if temp_x100 == 0 || top_k <= 1 {
-            let mut best_i = 0usize;
-            let mut best_v = self.logits[0];
+            let mut best_i = TOKEN_EOS;
+            let mut best_v = f32::NEG_INFINITY;
             for (i, &v) in self.logits.iter().enumerate().skip(1) {
+                if i == TOKEN_BOS || i == TOKEN_PAD {
+                    continue;
+                }
                 if v > best_v {
                     best_v = v;
                     best_i = i;
@@ -402,25 +448,32 @@ impl NxmModel {
         // Temperature + Top-K sampling
         let temp = (temp_x100 as f32) / 100.0;
         let k = top_k.min(self.logits.len()).min(64).max(1);
-        let mut pairs: Vec<(usize, f32)> = Vec::with_capacity(k);
+        let mut pairs = [(usize::MAX, f32::NEG_INFINITY); 64];
+        let mut pair_count = 0usize;
         for (i, &logit) in self.logits.iter().enumerate() {
+            if i == TOKEN_PAD || i == TOKEN_BOS {
+                continue;
+            }
             let value = logit / temp;
-            let insert_at = pairs
+            let insert_at = pairs[..pair_count]
                 .iter()
                 .position(|candidate| value > candidate.1)
-                .unwrap_or(pairs.len());
+                .unwrap_or(pair_count);
             if insert_at < k {
-                pairs.insert(insert_at, (i, value));
-                if pairs.len() > k {
-                    pairs.pop();
+                let new_len = (pair_count + 1).min(k);
+                for slot in (insert_at + 1..new_len).rev() {
+                    pairs[slot] = pairs[slot - 1];
                 }
-            } else if pairs.len() < k {
-                pairs.push((i, value));
+                pairs[insert_at] = (i, value);
+                pair_count = new_len;
             }
         }
 
-        let mut probs: Vec<f32> = pairs.iter().map(|p| p.1).collect();
-        softmax(&mut probs);
+        let mut probs = [0.0f32; 64];
+        for i in 0..pair_count {
+            probs[i] = pairs[i].1;
+        }
+        softmax(&mut probs[..pair_count]);
 
         self.rng_state ^= self.rng_state << 13;
         self.rng_state ^= self.rng_state >> 7;
@@ -428,7 +481,7 @@ impl NxmModel {
         let r = ((self.rng_state & 0xFFFF) as f32) / 65536.0;
 
         let mut cdf = 0.0f32;
-        for (idx, p) in probs.iter().enumerate() {
+        for (idx, p) in probs[..pair_count].iter().enumerate() {
             cdf += *p;
             if r <= cdf {
                 return pairs[idx].0;
@@ -444,7 +497,7 @@ impl NxmModel {
         temp_x100: u32,
         top_k: usize,
         mut on_piece: F,
-    ) -> InferResult {
+    ) -> Result<InferResult, &'static str> {
         ABORT_FLAG.store(false, Ordering::Release);
         self.clear_kv_cache();
 
@@ -453,14 +506,24 @@ impl NxmModel {
             .max_seq
             .saturating_sub(max_tokens.min(self.hdr.max_seq))
             .max(1);
-        let prompt_ids = self.tokenizer.encode_limited(prompt, true, prompt_limit);
+        let prompt_ids = self
+            .tokenizer
+            .encode_limited(prompt, true, prompt_limit)?;
+        if prompt_ids.is_empty() {
+            return Err("Model tokenizer produced no prompt tokens");
+        }
         let prompt_len = prompt_ids.len();
         let freq = timer::read_cntfrq().max(1);
         let t0 = timer::read_cntpct();
 
         let mut pos = 0usize;
-        let mut next_tok = 1usize;
+        let mut next_tok = TOKEN_BOS;
+        let mut aborted = false;
         for (idx, &tok) in prompt_ids.iter().enumerate() {
+            if ABORT_FLAG.load(Ordering::Acquire) {
+                aborted = true;
+                break;
+            }
             if pos >= self.hdr.max_seq {
                 break;
             }
@@ -469,11 +532,14 @@ impl NxmModel {
             if idx + 1 == prompt_ids.len() {
                 next_tok = self.sample_next(temp_x100, top_k);
             }
+            if idx % 8 == 7 && crate::scheduler::is_active() {
+                crate::scheduler::yield_now();
+            }
         }
 
         let mut output = String::new();
+        let mut pending_utf8 = Vec::with_capacity(4);
         let mut generated = 0usize;
-        let mut aborted = false;
 
         for _ in 0..max_tokens {
             if ABORT_FLAG.load(Ordering::Acquire) {
@@ -483,16 +549,29 @@ impl NxmModel {
             if next_tok == TOKEN_EOS || pos >= self.hdr.max_seq {
                 break;
             }
-            let piece = String::from(self.tokenizer.decode_token(next_tok));
-            if !piece.is_empty() {
-                on_piece(&piece);
-                output.push_str(&piece);
+            let output_start = output.len();
+            append_utf8_lossy(
+                &mut output,
+                &mut pending_utf8,
+                self.tokenizer.decode_bytes(next_tok),
+                false,
+            );
+            if output.len() > output_start {
+                on_piece(&output[output_start..]);
             }
             generated += 1;
 
             let _ = self.forward_token(next_tok, pos);
             pos += 1;
             next_tok = self.sample_next(temp_x100, top_k);
+            if crate::scheduler::is_active() {
+                crate::scheduler::yield_now();
+            }
+        }
+        let output_start = output.len();
+        append_utf8_lossy(&mut output, &mut pending_utf8, &[], true);
+        if output.len() > output_start {
+            on_piece(&output[output_start..]);
         }
 
         let dt_cnt = timer::read_cntpct().saturating_sub(t0);
@@ -505,7 +584,7 @@ impl NxmModel {
             0
         };
 
-        InferResult {
+        Ok(InferResult {
             output,
             prompt_tokens: prompt_len,
             generated_tokens: generated,
@@ -513,6 +592,6 @@ impl NxmModel {
             elapsed_us,
             tokens_per_sec_x100,
             aborted,
-        }
+        })
     }
 }

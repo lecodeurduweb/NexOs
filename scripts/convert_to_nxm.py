@@ -40,6 +40,8 @@ def quantize_f32_to_nxm_q8_0(values: list[float], rows: int, cols: int) -> bytes
         raise ValueError(f"Matrix size mismatch: got {len(values)}, expected {rows}x{cols}")
     if cols % Q8_BLOCK_ELEMS != 0:
         raise ValueError(f"cols={cols} must be a multiple of {Q8_BLOCK_ELEMS}")
+    if not all(math.isfinite(x) for x in values):
+        raise ValueError("Model weights must be finite float32 values")
     out = bytearray()
     for r in range(rows):
         base = r * cols
@@ -70,13 +72,35 @@ def pack_nxm_v1(
     w_cls: list[float] | None,
 ) -> bytes:
     vocab_size = len(vocab)
+    if not 4 <= vocab_size <= 65536:
+        raise ValueError("vocab_size must be between 4 and 65536")
+    if not 0 < dim <= 8192 or dim % Q8_BLOCK_ELEMS:
+        raise ValueError("dim must be a positive multiple of 32 no larger than 8192")
+    if not 0 < hidden_dim <= 32768 or hidden_dim % Q8_BLOCK_ELEMS:
+        raise ValueError("hidden_dim must be a positive multiple of 32 no larger than 32768")
+    if not 0 < n_heads <= dim or dim % n_heads:
+        raise ValueError("dim must divide evenly by n_heads")
+    if not 0 < n_kv_heads <= n_heads or n_heads % n_kv_heads:
+        raise ValueError("n_heads must divide evenly by n_kv_heads")
+    if n_layers <= 0 or n_layers > 64 or len(layers) != n_layers:
+        raise ValueError("layer count does not match model configuration")
+    if not 0 < max_seq <= 4096:
+        raise ValueError("max_seq must be between 1 and 4096")
+    if not math.isfinite(rope_theta) or rope_theta <= 0:
+        raise ValueError("rope_theta must be finite and positive")
     head_dim = dim // n_heads
     kv_dim = n_kv_heads * head_dim
+    if head_dim % 2 or kv_dim % Q8_BLOCK_ELEMS:
+        raise ValueError("head_dim must be even and kv_dim must be a multiple of 32")
     flags = FLAG_CRC32_INTEGRITY | (FLAG_TIED_CLS if w_cls is None else 0)
 
     payload = bytearray()
     for text, score in vocab:
-        raw = text.encode("utf-8")
+        if not math.isfinite(score):
+            raise ValueError("Tokenizer scores must be finite")
+        raw = encode_token_bytes(text)
+        if not raw or len(raw) > 256:
+            raise ValueError(f"Tokenizer piece length must be 1..256 bytes: {text!r}")
         payload.extend(struct.pack("<fH", float(score), len(raw)))
         payload.extend(raw)
 
@@ -84,6 +108,8 @@ def pack_nxm_v1(
     for lw in layers:
         if len(lw["rms_att"]) != dim or len(lw["rms_ffn"]) != dim:
             raise ValueError("RMSNorm weight length mismatch")
+        if not all(math.isfinite(x) for x in lw["rms_att"] + lw["rms_ffn"]):
+            raise ValueError("RMSNorm weights must be finite")
         payload.extend(struct.pack(f"<{dim}f", *lw["rms_att"]))
         payload.extend(quantize_f32_to_nxm_q8_0(lw["wq"], dim, dim))
         payload.extend(quantize_f32_to_nxm_q8_0(lw["wk"], kv_dim, dim))
@@ -96,6 +122,8 @@ def pack_nxm_v1(
 
     if len(rms_final) != dim:
         raise ValueError("rms_final length mismatch")
+    if not all(math.isfinite(x) for x in rms_final):
+        raise ValueError("RMSNorm weights must be finite")
     payload.extend(struct.pack(f"<{dim}f", *rms_final))
     if w_cls is not None:
         payload.extend(quantize_f32_to_nxm_q8_0(w_cls, vocab_size, dim))
@@ -124,6 +152,16 @@ def pack_nxm_v1(
     return hdr + payload_bytes
 
 
+def encode_token_bytes(text: str) -> bytes:
+    """Translate GGUF SentencePiece markers and byte-fallback pieces for NXM."""
+    if len(text) == 6 and text.startswith("<0x") and text.endswith(">"):
+        try:
+            return bytes((int(text[3:5], 16),))
+        except ValueError:
+            pass
+    return text.replace("▁", " ").encode("utf-8")
+
+
 def verify_nxm_file(path: str) -> dict[str, Any]:
     with open(path, "rb") as f:
         data = f.read()
@@ -144,7 +182,7 @@ def verify_nxm_file(path: str) -> dict[str, Any]:
         flags,
         payload_crc,
         payload_len,
-        _res,
+        reserved,
     ) = struct.unpack("<4sIIIIIIIIIfIIQ4s", data[:64])
 
     if magic != NXM_MAGIC:
@@ -153,22 +191,41 @@ def verify_nxm_file(path: str) -> dict[str, Any]:
         raise ValueError(f"Unsupported version: {ver}")
     if quant_type != QUANT_Q8_0:
         raise ValueError(f"Unsupported quant: {quant_type}")
-    if dim % 32 != 0 or hidden_dim % 32 != 0 or n_heads == 0 or dim % n_heads != 0:
+    if flags & ~(FLAG_TIED_CLS | FLAG_CRC32_INTEGRITY) or reserved != b"\x00" * 4:
+        raise ValueError("Unknown flags or nonzero reserved header bytes")
+    if not flags & FLAG_CRC32_INTEGRITY:
+        raise ValueError("CRC-32 integrity flag is required")
+    if not 4 <= vocab_size <= 65536 or not 0 < dim <= 8192 or dim % 32:
+        raise ValueError("Invalid vocab_size/dim geometry")
+    if not 0 < hidden_dim <= 32768 or hidden_dim % 32:
+        raise ValueError("Invalid hidden_dim geometry")
+    if not 0 < n_layers <= 64 or not 0 < n_heads <= dim or dim % n_heads:
         raise ValueError("Invalid dim/hidden_dim/n_heads geometry")
+    if not 0 < n_kv_heads <= n_heads or n_heads % n_kv_heads:
+        raise ValueError("Invalid n_kv_heads geometry")
+    head_dim = dim // n_heads
+    kv_dim = n_kv_heads * head_dim
+    if head_dim % 2 or kv_dim % 32 or not 0 < max_seq <= 4096:
+        raise ValueError("Invalid RoPE/KV/context geometry")
+    if not math.isfinite(rope_theta) or rope_theta <= 0:
+        raise ValueError("rope_theta must be finite and positive")
 
     actual_payload = data[NXM_HEADER_SIZE:]
-    if (flags & FLAG_CRC32_INTEGRITY) != 0:
-        if len(actual_payload) != payload_len:
-            raise ValueError(f"Payload length mismatch: got {len(actual_payload)}, header={payload_len}")
-        actual_crc = zlib.crc32(actual_payload) & 0xFFFFFFFF
-        if actual_crc != payload_crc:
-            raise ValueError(f"CRC-32 mismatch: got {actual_crc:#010x}, expected {payload_crc:#010x}")
+    if len(actual_payload) != payload_len:
+        raise ValueError(f"Payload length mismatch: got {len(actual_payload)}, header={payload_len}")
+    actual_crc = zlib.crc32(actual_payload) & 0xFFFFFFFF
+    if actual_crc != payload_crc:
+        raise ValueError(f"CRC-32 mismatch: got {actual_crc:#010x}, expected {payload_crc:#010x}")
 
     # Walk tokenizer and weight section lengths
     off = 64
     for _ in range(vocab_size):
         _score, tlen = struct.unpack_from("<fH", data, off)
+        if not math.isfinite(_score) or not 0 < tlen <= 256:
+            raise ValueError("Invalid tokenizer score or piece length")
         off += 6 + tlen
+        if off > len(data):
+            raise ValueError("Truncated tokenizer section")
 
     def q8_sz(r: int, c: int) -> int:
         return r * (c // Q8_BLOCK_ELEMS) * Q8_BLOCK_BYTES
@@ -293,8 +350,22 @@ def convert_from_gguf(path: str) -> bytes:
         cur = f.tell()
         data_start = ((cur + align - 1) // align) * align
 
-        def load_t(name: str) -> list[float]:
+        if arch != "llama":
+            raise ValueError(f"Unsupported GGUF architecture {arch!r}; only llama is supported")
+        if int(kv.get("tokenizer.ggml.bos_token_id", 1)) != 1:
+            raise ValueError("NXM v1 requires GGUF BOS token id 1")
+        if int(kv.get("tokenizer.ggml.eos_token_id", 2)) != 2:
+            raise ValueError("NXM v1 requires GGUF EOS token id 2")
+        tokenizer_model = kv.get("tokenizer.ggml.model", "llama")
+        if tokenizer_model not in ("llama", "spm"):
+            raise ValueError(f"Unsupported GGUF tokenizer {tokenizer_model!r}")
+
+        def load_t(name: str, expected_dims: tuple[int, ...]) -> list[float]:
             dims, ttype, toff = tensors[name]
+            if tuple(dims) != expected_dims:
+                raise ValueError(
+                    f"Tensor {name} has dimensions {tuple(dims)}, expected {expected_dims}"
+                )
             n_elems = 1
             for d in dims:
                 n_elems *= d
@@ -309,24 +380,24 @@ def convert_from_gguf(path: str) -> bytes:
                 raise ValueError(f"Unsupported tensor {name} type {ttype}")
             return _dequant_ggml_tensor(raw, ttype, n_elems)
 
-        tok_emb = load_t("token_embd.weight")
+        tok_emb = load_t("token_embd.weight", (dim, len(tokens)))
         layers = []
         for l in range(n_layers):
             layers.append(
                 {
-                    "rms_att": load_t(f"blk.{l}.attn_norm.weight"),
-                    "wq": load_t(f"blk.{l}.attn_q.weight"),
-                    "wk": load_t(f"blk.{l}.attn_k.weight"),
-                    "wv": load_t(f"blk.{l}.attn_v.weight"),
-                    "wo": load_t(f"blk.{l}.attn_output.weight"),
-                    "rms_ffn": load_t(f"blk.{l}.ffn_norm.weight"),
-                    "w1": load_t(f"blk.{l}.ffn_gate.weight"),
-                    "w2": load_t(f"blk.{l}.ffn_down.weight"),
-                    "w3": load_t(f"blk.{l}.ffn_up.weight"),
+                    "rms_att": load_t(f"blk.{l}.attn_norm.weight", (dim,)),
+                    "wq": load_t(f"blk.{l}.attn_q.weight", (dim, dim)),
+                    "wk": load_t(f"blk.{l}.attn_k.weight", (dim, kv_dim)),
+                    "wv": load_t(f"blk.{l}.attn_v.weight", (dim, kv_dim)),
+                    "wo": load_t(f"blk.{l}.attn_output.weight", (dim, dim)),
+                    "rms_ffn": load_t(f"blk.{l}.ffn_norm.weight", (dim,)),
+                    "w1": load_t(f"blk.{l}.ffn_gate.weight", (dim, hidden_dim)),
+                    "w2": load_t(f"blk.{l}.ffn_down.weight", (hidden_dim, dim)),
+                    "w3": load_t(f"blk.{l}.ffn_up.weight", (dim, hidden_dim)),
                 }
             )
-        rms_final = load_t("output_norm.weight")
-        w_cls = load_t("output.weight") if "output.weight" in tensors else None
+        rms_final = load_t("output_norm.weight", (dim,))
+        w_cls = load_t("output.weight", (dim, len(tokens))) if "output.weight" in tensors else None
         return pack_nxm_v1(
             vocab,
             dim,
@@ -344,6 +415,8 @@ def convert_from_gguf(path: str) -> bytes:
 
 
 def convert_from_llama2c(bin_path: str, tok_json: str | None) -> bytes:
+    if not tok_json:
+        raise ValueError("llama2.c conversion requires the matching --tokenizer JSON; no fallback vocabulary is fabricated")
     with open(bin_path, "rb") as f:
         dim, hidden_dim, n_layers, n_heads, n_kv_heads, raw_vocab, seq_len = struct.unpack(
             "<7i", f.read(28)
@@ -373,14 +446,13 @@ def convert_from_llama2c(bin_path: str, tok_json: str | None) -> bytes:
             f.read(rope_bytes)
         w_cls = None if shared else rd_f32(vocab_size * dim)
 
-    if tok_json:
-        with open(tok_json, "r", encoding="utf-8") as tf:
-            tdata = json.load(tf)
-        vocab = [(str(item[0]), float(item[1])) for item in tdata[:vocab_size]]
-    else:
-        vocab = [("<pad>", -10.0), ("<bos>", -10.0), ("<eos>", -10.0)]
-        for i in range(3, vocab_size):
-            vocab.append((chr(i) if 32 <= i < 127 else f"<t{i}>", 0.0))
+    with open(tok_json, "r", encoding="utf-8") as tf:
+        tdata = json.load(tf)
+    if len(tdata) != vocab_size:
+        raise ValueError(
+            f"Tokenizer vocabulary has {len(tdata)} entries, model requires {vocab_size}"
+        )
+    vocab = [(str(item[0]), float(item[1])) for item in tdata]
 
     layers = [
         {
