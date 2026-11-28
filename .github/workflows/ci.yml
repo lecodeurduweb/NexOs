@@ -110,6 +110,12 @@ jobs:
           set -o pipefail
           python3 scripts/test_real_ai_model.py 2>&1 | tee logs/real-ai-model.log
 
+      - name: Qwen2.5 conversational AI model in QEMU
+        run: |
+          mkdir -p logs
+          set -o pipefail
+          python3 scripts/test_real_qwen_model.py 2>&1 | tee logs/real-qwen-model.log
+
       - name: Upload logs and build artifacts
         if: always()
         uses: actions/upload-artifact@v4

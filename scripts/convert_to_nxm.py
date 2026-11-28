@@ -515,6 +515,8 @@ def convert_from_gguf(path: str) -> bytes:
         n_layers = int(kv[f"{arch}.block_count"])
         n_heads = int(kv[f"{arch}.attention.head_count"])
         n_kv_heads = int(kv.get(f"{arch}.attention.head_count_kv", n_heads))
+        head_dim = dim // n_heads
+        kv_dim = n_kv_heads * head_dim
         max_seq = min(4096, int(kv.get(f"{arch}.context_length", 512)))
         rope_theta = float(kv.get(f"{arch}.rope.freq_base", 10000.0))
         rms_epsilon = float(kv.get(f"{arch}.attention.layer_norm_rms_epsilon", 1e-5))

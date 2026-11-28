@@ -96,6 +96,7 @@ def wait_for_markers(fd, markers, timeout=45.0):
 
 def main():
     real_model_test = os.environ.get("NEXOS_REAL_MODEL_TEST") == "1"
+    qwen_model_test = os.environ.get("NEXOS_QWEN_MODEL_TEST") == "1"
     if not real_model_test:
         subprocess.run(["python3", "scripts/mk_test_disk.py"], check=True)
     else:
@@ -324,7 +325,9 @@ def main():
         diagnosis = json.loads(body)
         assert diagnosis["agent"] == "memory" and "pa_bits" in diagnosis["observation"]
 
-        chat_prompt = "Once upon a time" if real_model_test else "nexos status"
+        chat_prompt = "Explique simplement ce qu'est un ordinateur." if qwen_model_test else (
+            "Once upon a time" if real_model_test else "nexos status"
+        )
         code, body = https_req(
             f"{sbase}/api/v1/ai/chat",
             method="POST",
@@ -359,7 +362,11 @@ def main():
             method="POST",
             headers=bearer,
             data=json.dumps(
-                {"prompt": "status", "conversation_id": conversation_id, "max_tokens": 8}
+                {
+                    "prompt": "Dans ton tour precedent, quelle machine as-tu expliquee ?" if qwen_model_test else "status",
+                    "conversation_id": conversation_id,
+                    "max_tokens": 8,
+                }
             ).encode(),
         )
         assert code == 200

@@ -326,7 +326,6 @@ impl NxmTokenizer {
     pub fn supports_chatml(&self) -> bool {
         self.gpt2_bpe
             && self.find_token_bytes(b"<|im_start|>").is_some()
-            && self.find_token_bytes(b"<|im_sep|>").is_some()
             && self.find_token_bytes(b"<|im_end|>").is_some()
     }
 
@@ -451,6 +450,26 @@ impl NxmTokenizer {
     fn encode_bpe_text(&self, input: &[u8], ids: &mut Vec<usize>) -> Result<(), &'static str> {
         let mut start = 0usize;
         while start < input.len() {
+            let suffixes: [&[u8]; 7] = [
+                b"'s",
+                b"'t",
+                b"'re",
+                b"'ve",
+                b"'m",
+                b"'ll",
+                b"'d",
+            ];
+            if input[start] == b'\'' {
+                if let Some(suffix) = suffixes.iter().find(|suffix| {
+                    input[start..].len() >= suffix.len()
+                        && input[start..start + suffix.len()].eq_ignore_ascii_case(suffix)
+                }) {
+                    let end = start + suffix.len();
+                    self.append_bpe_segment(&input[start..end], ids)?;
+                    start = end;
+                    continue;
+                }
+            }
             let mut end = start + 1;
             let first = input[start];
             let category = if first.is_ascii_whitespace() {
@@ -462,11 +481,20 @@ impl NxmTokenizer {
             } else {
                 3
             };
-            if category == 2 {
-                while end < input.len() && end - start < 3 && input[end].is_ascii_digit() {
+            if category == 0 {
+                while end < input.len() && input[end].is_ascii_whitespace() {
                     end += 1;
                 }
-            } else {
+            } else if category == 1 {
+                while end < input.len() {
+                    let byte = input[end];
+                    let is_letter = byte.is_ascii_alphabetic() || byte >= 0x80;
+                    if !is_letter {
+                        break;
+                    }
+                    end += 1;
+                }
+            } else if category != 2 {
                 while end < input.len() {
                     let byte = input[end];
                     let next_category = if byte.is_ascii_whitespace() {

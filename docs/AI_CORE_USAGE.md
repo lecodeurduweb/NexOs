@@ -21,6 +21,20 @@ Pour convertir hors-ligne un modèle, utiliser `scripts/convert_to_nxm.py`. Le c
 
 Le format v2 ne signifie pas qu'un tokenizer est entièrement compatible : son pré-traitement Unicode n'a pas encore été comparé aux sorties officielles du tokenizer du modèle. Ne déployez pas un modèle conversationnel v2 avant d'avoir vérifié les IDs produits, la génération et les sorties réelles avec ce modèle.
 
+### Modèle conversationnel validé comme candidat
+
+Le candidat intégré aux tests est `Qwen/Qwen2.5-0.5B-Instruct`, licence Apache-2.0 :
+
+- architecture Qwen2 : 24 couches, largeur 896, FFN 4864, 14 têtes Q, 2 têtes KV ;
+- vocabulaire officiel : 151936 entrées ;
+- tokenizer GPT-2 BPE officiel ;
+- IDs spéciaux : BOS 151643, EOS 151645 ;
+- RMSNorm epsilon : `1e-6`, RoPE theta : `1 000 000` ;
+- poids GGUF testés : `bartowski/Qwen2.5-0.5B-Instruct-GGUF/Qwen2.5-0.5B-Instruct-Q8_0.gguf`, 531068480 octets, SHA-256 `25130A98AA782284A7DABEA0C23245B2FD371ED47244E79D78B8EC23245FDF96` ;
+- modèle NXM v2 produit : 557883516 octets, SHA-256 `53C8613D6CADAD18401958D75CAAC6398D236FE646A7EDA0C990EFF54EA85B90`.
+
+Ces empreintes proviennent d'une conversion reproductible. Le test CI télécharge les poids, vérifie les sommes, convertit en NXM v2, crée un disque FAT32 de 640 Mio et vérifie la conversation française sous QEMU. Cette validation n'est pas un test du Raspberry Pi 4 physique.
+
 ## 2. Utilisation depuis le Shell EL0 (`nexos#`, via `SYS_AI_CMD = 29`)
 
 ```text

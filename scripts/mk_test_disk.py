@@ -2,6 +2,7 @@
 """Generate a 16 MiB raw disk image with GPT partition table + FAT32 partition 1."""
 
 import os
+import argparse
 import struct
 import sys
 import zlib
@@ -107,8 +108,12 @@ def make_fat32_partition(num_sectors: int, model_path: str | None = None) -> byt
     return buf
 
 
-def build_gpt_disk(out_path: str, model_path: str | None = None) -> None:
-    total_sectors = 32768  # 16 MiB
+def build_gpt_disk(
+    out_path: str,
+    model_path: str | None = None,
+    size_mib: int = 16,
+) -> None:
+    total_sectors = size_mib * 1024 * 1024 // 512
     part_start = 2048
     part_sectors = total_sectors - 2048 - 64
     part_last = part_start + part_sectors - 1
@@ -167,6 +172,11 @@ def build_gpt_disk(out_path: str, model_path: str | None = None) -> None:
 
 
 if __name__ == "__main__":
-    target = sys.argv[1] if len(sys.argv) > 1 else "build/test_disk.img"
-    model = sys.argv[2] if len(sys.argv) > 2 else None
-    build_gpt_disk(target, model)
+    parser = argparse.ArgumentParser(description="Create NexOS GPT + FAT32 test disk")
+    parser.add_argument("target", nargs="?", default="build/test_disk.img")
+    parser.add_argument("model", nargs="?", default=None)
+    parser.add_argument("--size-mib", type=int, default=16)
+    args = parser.parse_args()
+    if args.size_mib < 16:
+        parser.error("--size-mib must be at least 16")
+    build_gpt_disk(args.target, args.model, args.size_mib)

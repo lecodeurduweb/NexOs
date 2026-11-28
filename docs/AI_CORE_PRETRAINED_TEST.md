@@ -35,3 +35,30 @@ dataset, not a capable general-purpose assistant. QEMU validates the ARM64
 inference path but does not establish Raspberry Pi 4 boot compatibility,
 physical memory pressure, or on-board performance. Those still require testing
 on the actual Pi 4 hardware.
+
+## Qwen2.5-0.5B-Instruct conversational candidate
+
+The CI fixture also verifies `Qwen/Qwen2.5-0.5B-Instruct`, an instruction-tuned
+Apache-2.0 model. It uses Bartowski's Q8_0 GGUF artifact for the official
+weights:
+
+- source: `bartowski/Qwen2.5-0.5B-Instruct-GGUF`
+- source revision: `41ba88dbac95fed2528c92514c131d73eb5a174b`
+- source file: `Qwen2.5-0.5B-Instruct-Q8_0.gguf`
+- source size: `531068480` bytes
+- source SHA-256: `25130A98AA782284A7DABEA0C23245B2FD371ED47244E79D78B8EC23245FDF96`
+- official tokenizer SHA-256: `C0382117EA329CDF097041132F6D735924B697924D6F6FC3945713E96CE87539`
+- NXM v2 size: `557883516` bytes
+- NXM v2 SHA-256: `53C8613D6CADAD18401958D75CAAC6398D236FE646A7EDA0C990EFF54EA85B90`
+
+Run the Qwen fixture from the repository root with:
+
+```bash
+python3 scripts/test_real_qwen_model.py
+```
+
+The fixture downloads and hashes the GGUF and tokenizer, converts the real
+weights to NXM v2, verifies geometry and CRC-32, creates a 640 MiB FAT32 disk,
+and boots NexOS in QEMU. It sends a French instruction and a follow-up through
+`/api/v1/ai/chat`. This proves the conversational path and real-weight loading
+in CI, but it does not prove physical Raspberry Pi 4 boot or throughput.
