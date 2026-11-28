@@ -18,6 +18,33 @@ VM_IP = "10.77.0.2"
 PCAP_PATH = "build/stage11_tap.pcap"
 SUDO_PREFIX = ""
 
+DNS_RESPONDER_CODE = """
+import socket, struct, sys
+host_ip = sys.argv[1]
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.bind((host_ip, 53))
+print("DNS_READY", flush=True)
+while True:
+    data, addr = sock.recvfrom(512)
+    if len(data) < 12:
+        continue
+    txid = data[0:2]
+    idx = 12
+    while idx < len(data) and data[idx] != 0:
+        idx += 1 + data[idx]
+    idx += 5
+    question = data[12:idx]
+    resp = (
+        txid
+        + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0)
+        + question
+        + struct.pack("!HHHIH", 0xC00C, 1, 1, 60, 4)
+        + socket.inet_aton("10.77.0.42")
+    )
+    sock.sendto(resp, addr)
+"""
+
 
 def run_cmd(cmd, check=True):
     return subprocess.run(cmd, shell=True, check=check, capture_output=True, text=True)
@@ -41,42 +68,18 @@ def get_if_mac(ifname):
         return ""
 
 
-def start_dns_server(stop_event, stats):
-    """Minimal RFC 1035 UDP DNS responder on 10.77.0.1:53 for nexos.local -> 10.77.0.42."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        sock.bind((HOST_IP, 53))
-    except OSError as e:
-        print(f"[host-dns] Failed to bind {HOST_IP}:53: {e}")
-        return
-    sock.settimeout(0.2)
-    while not stop_event.is_set():
-        try:
-            data, addr = sock.recvfrom(512)
-        except socket.timeout:
-            continue
-        except OSError:
-            break
-        if len(data) < 12:
-            continue
-        txid = data[0:2]
-        # Find end of QNAME
-        idx = 12
-        while idx < len(data) and data[idx] != 0:
-            idx += 1 + data[idx]
-        idx += 5  # null + QTYPE(2) + QCLASS(2)
-        question = data[12:idx]
-        resp = (
-            txid
-            + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0)
-            + question
-            + struct.pack("!HHHIH", 0xC00C, 1, 1, 60, 4)
-            + socket.inet_aton("10.77.0.42")
-        )
-        sock.sendto(resp, addr)
-        stats["dns_queries"] += 1
-    sock.close()
+def start_dns_server_process():
+    """Start RFC 1035 UDP DNS responder on 10.77.0.1:53 (using sudo -n if needed)."""
+    cmd = [sys.executable, "-c", DNS_RESPONDER_CODE, HOST_IP]
+    if SUDO_PREFIX:
+        cmd = ["sudo", "-n"] + cmd
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    ready_line = proc.stdout.readline().strip()
+    if ready_line != "DNS_READY":
+        err = proc.stderr.read().strip()
+        proc.terminate()
+        raise RuntimeError(f"Host DNS server failed to bind {HOST_IP}:53: {err or ready_line}")
+    return proc
 
 
 def read_until(fd, marker, timeout=12.0, log_buf=None):
@@ -178,10 +181,7 @@ def main():
         actual_mac = get_if_mac(TAP_IF)
     assert actual_mac == TAP_MAC, f"Host TAP MAC mismatch: expected {TAP_MAC}, got {actual_mac}"
 
-    stop_dns = threading.Event()
-    dns_stats = {"dns_queries": 0}
-    dns_thread = threading.Thread(target=start_dns_server, args=(stop_dns, dns_stats), daemon=True)
-    dns_thread.start()
+    dns_proc = start_dns_server_process()
 
     master, slave = pty.openpty()
     qemu_cmd = [
@@ -270,7 +270,15 @@ def main():
                 assert "nexos.local -> 10.77.0.42" in chunk, "DNS resolution failed!"
 
     finally:
-        stop_dns.set()
+        if dns_proc is not None:
+            if SUDO_PREFIX:
+                run_cmd(f"sudo -n kill {dns_proc.pid} 2>/dev/null || true", check=False)
+            else:
+                dns_proc.terminate()
+            try:
+                dns_proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
         proc.terminate()
         try:
             proc.wait(timeout=2)
