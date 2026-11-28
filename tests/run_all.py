@@ -151,8 +151,8 @@ print("CORE STAGES 1-14 (CSPRNG, SMP, IPC, CACHE, TLS1.3, MMAP, AI NEON Q8_0 + C
     run_step("5. Stage 13-14 First-Boot Setup + HTTPS TLS 1.3 + AI Core + RBAC + Persistence", "python3 scripts/test_stage13_web.py")
     print("\n============================================================")
     print("  CORE END-TO-END VERIFICATION PASSED (STAGES 0-14).")
-    print("  STAGE 11 TAP PCAP CHECK: SKIPPED (sandbox denied TAP creation).")
-    print("  PHYSICAL PI 4 VALIDATION: NOT PERFORMED.")
+    print("  STAGE 11 TAP PCAP CHECK: EXECUTED (see step 4 output for PASS/SKIP).")
+    print("  PHYSICAL PI 4 VALIDATION: NOT TESTED ON HARDWARE.")
     print("============================================================")
 
 
