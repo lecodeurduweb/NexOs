@@ -1,4 +1,4 @@
-//! Native NexOS `.nxm` v1 Binary Model Container & Header Validation.
+//! Native NexOS `.nxm` v1/v2 Binary Model Container & Header Validation.
 
 use core::convert::TryInto;
 
@@ -6,6 +6,8 @@ pub const NXM_MAGIC: [u8; 4] = *b"NXM1";
 pub const GGUF_MAGIC: [u8; 4] = *b"GGUF";
 pub const NXM_VERSION: u32 = 1;
 pub const NXM_HEADER_SIZE: usize = 64;
+pub const NXM_VERSION_CHAT: u32 = 2;
+pub const NXM_CHAT_HEADER_SIZE: usize = 80;
 
 pub const QUANT_F32: u32 = 0;
 pub const QUANT_Q8_0: u32 = 1;
@@ -14,7 +16,12 @@ pub const Q8_BLOCK_BYTES: usize = 36; // 4B f32 scale + 32B i8 weights
 
 pub const FLAG_TIED_CLS: u32 = 1 << 0;
 pub const FLAG_CRC32_INTEGRITY: u32 = 1 << 1;
-const KNOWN_FLAGS: u32 = FLAG_TIED_CLS | FLAG_CRC32_INTEGRITY;
+pub const FLAG_GPT2_BPE: u32 = 1 << 2;
+pub const FLAG_NO_BOS: u32 = 1 << 3;
+pub const FLAG_QKV_BIASES: u32 = 1 << 4;
+pub const MAX_VOCAB_SIZE: usize = 262_144;
+const KNOWN_FLAGS: u32 =
+    FLAG_TIED_CLS | FLAG_CRC32_INTEGRITY | FLAG_GPT2_BPE | FLAG_NO_BOS | FLAG_QKV_BIASES;
 
 #[derive(Clone, Debug)]
 pub struct NxmHeader {
@@ -28,7 +35,10 @@ pub struct NxmHeader {
     pub max_seq: usize,
     pub quant_type: u32,
     pub rope_theta: f32,
+    pub rms_epsilon: f32,
     pub flags: u32,
+    pub bos_id: usize,
+    pub eos_id: usize,
     pub payload_crc32: u32,
     pub payload_len: u64,
 }
@@ -89,7 +99,7 @@ pub fn inspect_gguf(data: &[u8]) -> Option<GgufSummary> {
 impl NxmHeader {
     pub fn parse(data: &[u8]) -> Result<Self, FormatError> {
         let hdr = Self::parse_header(data, data.len())?;
-        let actual_payload = &data[NXM_HEADER_SIZE..];
+        let actual_payload = &data[hdr.header_size()..];
         if (hdr.flags & FLAG_CRC32_INTEGRITY) != 0 {
             let actual_crc = crate::security::sha256::crc32(actual_payload);
             if actual_crc != hdr.payload_crc32 {
@@ -116,8 +126,16 @@ impl NxmHeader {
             return Err(FormatError::BadMagic);
         }
         let version = rd_u32(data, 4)?;
-        if version != NXM_VERSION {
+        if version != NXM_VERSION && version != NXM_VERSION_CHAT {
             return Err(FormatError::UnsupportedVersion(version));
+        }
+        let header_size = if version == NXM_VERSION {
+            NXM_HEADER_SIZE
+        } else {
+            NXM_CHAT_HEADER_SIZE
+        };
+        if data.len() < header_size {
+            return Err(FormatError::TruncatedData);
         }
 
         let vocab_size = rd_u32(data, 8)? as usize;
@@ -132,12 +150,26 @@ impl NxmHeader {
         let flags = rd_u32(data, 44)?;
         let payload_crc32 = rd_u32(data, 48)?;
         let payload_len = rd_u64(data, 52)?;
-        let reserved = rd_u32(data, 60)?;
+        let (bos_id, eos_id, rms_epsilon, reserved) = if version == NXM_VERSION {
+            (1, 2, 1e-5, rd_u32(data, 60)?)
+        } else {
+            (
+                rd_u32(data, 64)? as usize,
+                rd_u32(data, 68)? as usize,
+                f32::from_bits(rd_u32(data, 72)?),
+                rd_u32(data, 76)?,
+            )
+        };
 
         if quant_type != QUANT_Q8_0 {
             return Err(FormatError::UnsupportedQuant(quant_type));
         }
-        if flags & !KNOWN_FLAGS != 0 || reserved != 0 {
+        let allowed_flags = if version == NXM_VERSION {
+            FLAG_TIED_CLS | FLAG_CRC32_INTEGRITY
+        } else {
+            KNOWN_FLAGS
+        };
+        if flags & !allowed_flags != 0 || reserved != 0 {
             return Err(FormatError::InvalidHyperparams(
                 "unknown flags or nonzero reserved header bytes",
             ));
@@ -147,7 +179,7 @@ impl NxmHeader {
                 "CRC-32 integrity flag is required",
             ));
         }
-        if vocab_size < 4 || vocab_size > 65536 {
+        if vocab_size < 4 || vocab_size > MAX_VOCAB_SIZE {
             return Err(FormatError::InvalidHyperparams("vocab_size out of range"));
         }
         if dim == 0 || dim > 8192 || dim % Q8_BLOCK_ELEMS != 0 {
@@ -178,7 +210,7 @@ impl NxmHeader {
         }
 
         let actual_payload_len = total_file_size
-            .checked_sub(NXM_HEADER_SIZE)
+            .checked_sub(header_size)
             .ok_or(FormatError::TruncatedData)?;
         if actual_payload_len as u64 != payload_len {
             return Err(FormatError::InvalidHyperparams("payload length mismatch"));
@@ -187,6 +219,22 @@ impl NxmHeader {
         if !rope_theta.is_finite() || rope_theta <= 0.0 {
             return Err(FormatError::InvalidHyperparams(
                 "rope_theta must be finite and positive",
+            ));
+        }
+        if !rms_epsilon.is_finite() || rms_epsilon <= 0.0 || rms_epsilon > 0.01 {
+            return Err(FormatError::InvalidHyperparams(
+                "rms_epsilon must be finite and in (0, 0.01]",
+            ));
+        }
+        if bos_id >= vocab_size || eos_id >= vocab_size || bos_id == eos_id {
+            return Err(FormatError::InvalidHyperparams(
+                "BOS/EOS token IDs must be distinct vocabulary entries",
+            ));
+        }
+        if version == NXM_VERSION && (flags & (FLAG_GPT2_BPE | FLAG_NO_BOS | FLAG_QKV_BIASES)) != 0
+        {
+            return Err(FormatError::InvalidHyperparams(
+                "v1 NXM cannot use v2 tokenizer or QKV features",
             ));
         }
 
@@ -201,10 +249,22 @@ impl NxmHeader {
             max_seq,
             quant_type,
             rope_theta,
+            rms_epsilon,
             flags,
+            bos_id,
+            eos_id,
             payload_crc32,
             payload_len,
         })
+    }
+
+    #[inline]
+    pub fn header_size(&self) -> usize {
+        if self.version == NXM_VERSION_CHAT {
+            NXM_CHAT_HEADER_SIZE
+        } else {
+            NXM_HEADER_SIZE
+        }
     }
 
     #[inline]
@@ -240,10 +300,16 @@ impl NxmHeader {
             + self.n_heads * self.max_seq
             + self.hidden_dim * 2
             + self.vocab_size;
-        let allocation_count = self.n_layers * 11 + 16;
+        let qkv_bias_bytes = if self.flags & FLAG_QKV_BIASES != 0 {
+            self.n_layers * (self.dim + kv_dim * 2) * 4
+        } else {
+            0
+        };
+        let allocation_count = self.n_layers * 14 + 16;
         emb_bytes
             + cls_bytes
             + self.n_layers * (per_layer_q8 + per_layer_f32)
+            + qkv_bias_bytes
             + kv_cache_bytes
             + rope_bytes
             + scratch_elements * 4

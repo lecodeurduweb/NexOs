@@ -9,12 +9,14 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::arch::timer;
 
 use super::format::{
-    FormatError, NxmHeader, FLAG_CRC32_INTEGRITY, FLAG_TIED_CLS, Q8_BLOCK_BYTES,
-    Q8_BLOCK_ELEMS,
+    FormatError, NxmHeader, FLAG_CRC32_INTEGRITY, FLAG_NO_BOS, FLAG_QKV_BIASES,
+    FLAG_TIED_CLS, NXM_CHAT_HEADER_SIZE, Q8_BLOCK_BYTES, Q8_BLOCK_ELEMS,
 };
 use super::arena_vec::ArenaVec;
-use super::tensor::{dequant_row_q8_0, dot_f32, gemv_q8_0, powf, rmsnorm, siluf, sin_cos_f32, softmax};
-use super::tokenizer::{NxmTokenizer, TOKEN_BOS, TOKEN_EOS, TOKEN_PAD};
+use super::tensor::{
+    dequant_row_q8_0, dot_f32, gemv_q8_0, powf, rmsnorm_eps, siluf, sin_cos_f32, softmax,
+};
+use super::tokenizer::NxmTokenizer;
 use crate::filesystem::vfs::VfsFileReader;
 
 struct NxmPayloadReader<'a> {
@@ -77,6 +79,9 @@ struct LayerWeights {
     wq: ArenaVec<u8>,
     wk: ArenaVec<u8>,
     wv: ArenaVec<u8>,
+    bq: Option<ArenaVec<f32>>,
+    bk: Option<ArenaVec<f32>>,
+    bv: Option<ArenaVec<f32>>,
     wo: ArenaVec<u8>,
     rms_ffn: ArenaVec<f32>,
     w1: ArenaVec<u8>,
@@ -182,10 +187,22 @@ impl NxmModel {
         if file_size < super::format::NXM_HEADER_SIZE {
             return Err(FormatError::TooSmall);
         }
-        let mut header_bytes = [0u8; super::format::NXM_HEADER_SIZE];
+        let mut header_bytes = [0u8; NXM_CHAT_HEADER_SIZE];
         reader
-            .read_exact(&mut header_bytes)
+            .read_exact(&mut header_bytes[..super::format::NXM_HEADER_SIZE])
             .map_err(FormatError::ReadFailed)?;
+        let header_len = if u32::from_le_bytes(header_bytes[4..8].try_into().unwrap())
+            == super::format::NXM_VERSION_CHAT
+        {
+            NXM_CHAT_HEADER_SIZE
+        } else {
+            super::format::NXM_HEADER_SIZE
+        };
+        if header_len > super::format::NXM_HEADER_SIZE {
+            reader
+                .read_exact(&mut header_bytes[super::format::NXM_HEADER_SIZE..header_len])
+                .map_err(FormatError::ReadFailed)?;
+        }
         let hdr = NxmHeader::parse_header(&header_bytes, file_size)?;
         let runtime_bytes = hdr.estimated_runtime_bytes();
         if runtime_bytes > budget_bytes {
@@ -203,6 +220,9 @@ impl NxmModel {
         let (tokenizer, tokenizer_bytes) = NxmTokenizer::parse_stream(
             hdr.vocab_size,
             heap_budget_bytes,
+            hdr.flags,
+            hdr.bos_id,
+            hdr.eos_id,
             &mut |out| payload.read_exact(out),
         )?;
         let req = runtime_bytes
@@ -233,6 +253,15 @@ impl NxmModel {
             let wq = read_q8_matrix(&mut payload, dim, dim)?;
             let wk = read_q8_matrix(&mut payload, kv_dim, dim)?;
             let wv = read_q8_matrix(&mut payload, kv_dim, dim)?;
+            let (bq, bk, bv) = if hdr.flags & FLAG_QKV_BIASES != 0 {
+                (
+                    Some(read_f32_vec(&mut payload, dim)?),
+                    Some(read_f32_vec(&mut payload, kv_dim)?),
+                    Some(read_f32_vec(&mut payload, kv_dim)?),
+                )
+            } else {
+                (None, None, None)
+            };
             let wo = read_q8_matrix(&mut payload, dim, dim)?;
             let rms_ffn = read_f32_vec(&mut payload, dim)?;
             let w1 = read_q8_matrix(&mut payload, hidden, dim)?;
@@ -243,6 +272,9 @@ impl NxmModel {
                 wq,
                 wk,
                 wv,
+                bq,
+                bk,
+                bv,
                 wo,
                 rms_ffn,
                 w1,
@@ -347,11 +379,26 @@ impl NxmModel {
 
         for l in 0..self.hdr.n_layers {
             let lw = &self.layers[l];
-            rmsnorm(&mut self.xb, &self.x, &lw.rms_att);
+            rmsnorm_eps(&mut self.xb, &self.x, &lw.rms_att, self.hdr.rms_epsilon);
 
             gemv_q8_0(&mut self.q, &lw.wq, &self.xb, dim, dim);
             gemv_q8_0(&mut self.k, &lw.wk, &self.xb, kv_dim, dim);
             gemv_q8_0(&mut self.v, &lw.wv, &self.xb, kv_dim, dim);
+            if let Some(bias) = &lw.bq {
+                for (value, bias) in self.q.iter_mut().zip(bias.iter()) {
+                    *value += *bias;
+                }
+            }
+            if let Some(bias) = &lw.bk {
+                for (value, bias) in self.k.iter_mut().zip(bias.iter()) {
+                    *value += *bias;
+                }
+            }
+            if let Some(bias) = &lw.bv {
+                for (value, bias) in self.v.iter_mut().zip(bias.iter()) {
+                    *value += *bias;
+                }
+            }
 
             // Apply Rotary Position Embedding (RoPE) to Q and K
             for h in 0..n_heads {
@@ -410,7 +457,7 @@ impl NxmModel {
             }
 
             // SwiGLU Feed-Forward Network: w2(silu(w1(norm(x))) * w3(norm(x)))
-            rmsnorm(&mut self.xb, &self.x, &lw.rms_ffn);
+            rmsnorm_eps(&mut self.xb, &self.x, &lw.rms_ffn, self.hdr.rms_epsilon);
             gemv_q8_0(&mut self.hb, &lw.w1, &self.xb, hidden, dim);
             gemv_q8_0(&mut self.hb2, &lw.w3, &self.xb, hidden, dim);
             for i in 0..hidden {
@@ -423,7 +470,12 @@ impl NxmModel {
         }
 
         // Final RMSNorm & Logits projection (using NEON GEMV)
-        rmsnorm(&mut self.xb, &self.x, &self.rms_final);
+        rmsnorm_eps(
+            &mut self.xb,
+            &self.x,
+            &self.rms_final,
+            self.hdr.rms_epsilon,
+        );
         let cls_mat = self.w_cls.as_deref().unwrap_or(&self.tok_emb);
         gemv_q8_0(&mut self.logits, cls_mat, &self.xb, self.hdr.vocab_size, dim);
         &self.logits
@@ -431,10 +483,10 @@ impl NxmModel {
 
     fn sample_next(&mut self, temp_x100: u32, top_k: usize) -> usize {
         if temp_x100 == 0 || top_k <= 1 {
-            let mut best_i = TOKEN_EOS;
+            let mut best_i = self.tokenizer.eos_id();
             let mut best_v = f32::NEG_INFINITY;
-            for (i, &v) in self.logits.iter().enumerate().skip(1) {
-                if i == TOKEN_BOS || i == TOKEN_PAD {
+            for (i, &v) in self.logits.iter().enumerate() {
+                if i == self.tokenizer.bos_id() || self.tokenizer.is_pad(i) {
                     continue;
                 }
                 if v > best_v {
@@ -451,7 +503,7 @@ impl NxmModel {
         let mut pairs = [(usize::MAX, f32::NEG_INFINITY); 64];
         let mut pair_count = 0usize;
         for (i, &logit) in self.logits.iter().enumerate() {
-            if i == TOKEN_PAD || i == TOKEN_BOS {
+            if self.tokenizer.is_pad(i) || i == self.tokenizer.bos_id() {
                 continue;
             }
             let value = logit / temp;
@@ -506,9 +558,11 @@ impl NxmModel {
             .max_seq
             .saturating_sub(max_tokens.min(self.hdr.max_seq))
             .max(1);
-        let prompt_ids = self
-            .tokenizer
-            .encode_limited(prompt, true, prompt_limit)?;
+        let prompt_ids = self.tokenizer.encode_limited(
+            prompt,
+            self.hdr.flags & FLAG_NO_BOS == 0,
+            prompt_limit,
+        )?;
         if prompt_ids.is_empty() {
             return Err("Model tokenizer produced no prompt tokens");
         }
@@ -517,7 +571,7 @@ impl NxmModel {
         let t0 = timer::read_cntpct();
 
         let mut pos = 0usize;
-        let mut next_tok = TOKEN_BOS;
+        let mut next_tok = self.tokenizer.eos_id();
         let mut aborted = false;
         for (idx, &tok) in prompt_ids.iter().enumerate() {
             if ABORT_FLAG.load(Ordering::Acquire) {
@@ -546,7 +600,7 @@ impl NxmModel {
                 aborted = true;
                 break;
             }
-            if next_tok == TOKEN_EOS || pos >= self.hdr.max_seq {
+            if next_tok == self.tokenizer.eos_id() || pos >= self.hdr.max_seq {
                 break;
             }
             let output_start = output.len();

@@ -61,6 +61,10 @@ print("RPi4 SD MBR + FAT32 layout verified (KERNEL8.IMG, CONFIG.TXT, CMDLINE.TXT
         """python3 -c '
 import json, os, struct, subprocess, tempfile
 with tempfile.TemporaryDirectory() as td:
+run_step(
+    "2c. Test NXM v1/v2 Packing, BPE Metadata, and QKV Bias Validation",
+    "python3 tests/test_nxm_converter.py",
+) as td:
     jp = os.path.join(td, "mini.json")
     np_out = os.path.join(td, "mini.nxm")
     spec = {

@@ -124,7 +124,24 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     String::from(&text[..end])
 }
 
-fn build_chat_prompt(turns: &[ChatTurn], prompt: &str) -> String {
+fn build_chat_prompt(turns: &[ChatTurn], prompt: &str, chatml: bool) -> String {
+    if chatml {
+        let mut context = format!(
+            "<|im_start|>system\nYou are NexOS, a helpful assistant. Reply in the user's language.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+            prompt
+        );
+        for turn in turns.iter().rev() {
+            let previous = format!(
+                "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n{}<|im_end|>\n",
+                turn.user, turn.assistant
+            );
+            if previous.len().saturating_add(context.len()) > MAX_CHAT_CONTEXT_BYTES {
+                break;
+            }
+            context = format!("{}{}", previous, context);
+        }
+        return context;
+    }
     let mut context = format!("user: {} assistant:", prompt);
     for turn in turns.iter().rev() {
         let previous = format!("user: {} assistant: {} ", turn.user, turn.assistant);
@@ -134,6 +151,14 @@ fn build_chat_prompt(turns: &[ChatTurn], prompt: &str) -> String {
         context = format!("{}{}", previous, context);
     }
     context
+}
+
+fn model_supports_chatml() -> bool {
+    AI_STATE
+        .lock()
+        .model
+        .as_ref()
+        .map_or(false, |model| model.tokenizer.supports_chatml())
 }
 
 /// Run a model-backed chat turn and retain a bounded, user-owned in-memory history.
@@ -183,7 +208,11 @@ pub fn chat(
         (state.conversations.len() - 1, true)
     };
 
-    let context = build_chat_prompt(&state.conversations[index].turns, prompt);
+    let context = build_chat_prompt(
+        &state.conversations[index].turns,
+        prompt,
+        model_supports_chatml(),
+    );
     let inference = match infer(&context, max_tokens.clamp(1, 64), 0, 1) {
         Ok(result) => result,
         Err(error) => {
@@ -377,7 +406,7 @@ pub fn load_from_vfs(path: &str) -> Result<String, String> {
     .map_err(|e| format!("VFS open '{}': {:?}", path, e))?;
     let mdl = result.map_err(|e| match e {
         FormatError::UnsupportedGguf(g) => format!(
-            "Unsupported external GGUF v{} ({} tensors): convert to NexOS .nxm v1",
+            "Unsupported external GGUF v{} ({} tensors): convert to NexOS .nxm",
             g.version, g.tensor_count
         ),
         FormatError::BudgetExceeded {

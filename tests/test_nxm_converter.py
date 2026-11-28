@@ -6,6 +6,7 @@ import unittest
 from scripts.convert_to_nxm import (
     convert_from_llama2c,
     encode_token_bytes,
+    build_gpt2_bpe_vocab,
     pack_nxm_v1,
     verify_nxm_file,
 )
@@ -84,6 +85,40 @@ class NxmConverterTests(unittest.TestCase):
         self.assertEqual(encode_token_bytes("▁hello"), b" hello")
         self.assertEqual(encode_token_bytes("<0xC3>"), b"\xc3")
         self.assertEqual(encode_token_bytes("<0xZZ>"), b"<0xZZ>")
+
+    def test_v2_header_carries_runtime_parameters_and_biases(self):
+        dim = 32
+        layer = {
+            "rms_att": [1.0] * dim,
+            "wq": [0.1] * (dim * dim),
+            "wk": [0.1] * (dim * dim),
+            "wv": [0.1] * (dim * dim),
+            "bq": [0.01] * dim,
+            "bk": [0.02] * dim,
+            "bv": [0.03] * dim,
+            "wo": [0.1] * (dim * dim),
+            "rms_ffn": [1.0] * dim,
+            "w1": [0.1] * (dim * dim),
+            "w2": [0.1] * (dim * dim),
+            "w3": [0.1] * (dim * dim),
+        }
+        data = pack_nxm_v1(
+            [("<pad>", -10.0), ("<bos>", -10.0), ("<eos>", -10.0), ("a", 0.0), ("b", 0.0)],
+            dim, dim, 1, 2, 2, 16, 1_000_000.0,
+            [0.1] * (5 * dim), [layer], [1.0] * dim, None,
+            bos_id=3, eos_id=4, rms_epsilon=1e-6,
+        )
+        result = self.verify_bytes(data)
+        self.assertEqual(result["version"], 2)
+        self.assertEqual(result["bos_id"], 3)
+        self.assertEqual(result["eos_id"], 4)
+        self.assertAlmostEqual(result["rms_epsilon"], 1e-6)
+
+    def test_gpt2_byte_mapping_and_explicit_merge_ranks(self):
+        self.assertEqual(encode_token_bytes("Ã©", gpt2_bpe=True), b"\xc3\xa9")
+        vocab = build_gpt2_bpe_vocab(["a", "b", "ab", "<|special|>"], [1, 1, 1, 3], ["a b"])
+        self.assertEqual(vocab[2][1], 0.0)
+        self.assertLess(vocab[3][1], -3e38)
 
     def test_llama2c_requires_explicit_tokenizer(self):
         with self.assertRaisesRegex(ValueError, "requires the matching --tokenizer"):

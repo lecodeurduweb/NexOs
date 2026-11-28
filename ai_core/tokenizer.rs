@@ -4,11 +4,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::convert::TryInto;
 
-use super::format::FormatError;
+use super::format::{FormatError, FLAG_GPT2_BPE, MAX_VOCAB_SIZE};
 
 pub const TOKEN_PAD: usize = 0;
 pub const TOKEN_BOS: usize = 1;
 pub const TOKEN_EOS: usize = 2;
+const BPE_SPECIAL_SENTINEL: f32 = -f32::MAX;
 
 #[derive(Clone)]
 struct VocabEntry {
@@ -17,23 +18,66 @@ struct VocabEntry {
     score: f32,
 }
 
+fn token_text(bytes: &[u8]) -> Result<String, FormatError> {
+    let capacity = bytes
+        .len()
+        .checked_mul(3)
+        .ok_or(FormatError::InvalidHyperparams("token text size overflow"))?;
+    let mut text = String::new();
+    text.try_reserve_exact(capacity)
+        .map_err(|_| FormatError::HeapAllocation)?;
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        match core::str::from_utf8(remaining) {
+            Ok(valid) => {
+                text.push_str(valid);
+                break;
+            }
+            Err(error) => {
+                let valid_len = error.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(valid) = core::str::from_utf8(&remaining[..valid_len]) {
+                        text.push_str(valid);
+                    }
+                    remaining = &remaining[valid_len..];
+                } else if let Some(invalid_len) = error.error_len() {
+                    text.push('\u{FFFD}');
+                    remaining = &remaining[invalid_len..];
+                } else {
+                    text.push('\u{FFFD}');
+                    break;
+                }
+            }
+        }
+    }
+    Ok(text)
+}
+
 #[derive(Clone)]
 pub struct NxmTokenizer {
     vocab: Vec<VocabEntry>,
     token_order: Vec<usize>,
+    special_tokens: Vec<usize>,
+    byte_tokens: [usize; 256],
     first_byte_offsets: [usize; 257],
+    gpt2_bpe: bool,
+    bos_id: usize,
+    eos_id: usize,
 }
 
 impl NxmTokenizer {
     pub fn parse_stream<F>(
         vocab_size: usize,
         heap_budget_bytes: usize,
+        flags: u32,
+        bos_id: usize,
+        eos_id: usize,
         read_exact: &mut F,
     ) -> Result<(Self, usize), FormatError>
     where
         F: FnMut(&mut [u8]) -> Result<(), FormatError>,
     {
-        if !(4..=65536).contains(&vocab_size) {
+        if !(4..=MAX_VOCAB_SIZE).contains(&vocab_size) {
             return Err(FormatError::InvalidHyperparams("vocab_size out of range"));
         }
         let entry_bytes = core::mem::size_of::<VocabEntry>()
@@ -92,7 +136,7 @@ impl NxmTokenizer {
                 .map_err(|_| FormatError::HeapAllocation)?;
             raw.resize(text_len, 0);
             read_exact(&mut raw)?;
-            let text = String::from_utf8_lossy(&raw).into_owned();
+            let text = token_text(&raw)?;
             vocab.push(VocabEntry {
                 text,
                 bytes: raw,
@@ -100,17 +144,23 @@ impl NxmTokenizer {
             });
         }
 
-        let tokenizer = Self::with_index(vocab)?;
+        let tokenizer = Self::with_index(vocab, flags, bos_id, eos_id)?;
         Ok((tokenizer, estimated_bytes))
     }
 
-    fn with_index(vocab: Vec<VocabEntry>) -> Result<Self, FormatError> {
+    fn with_index(
+        vocab: Vec<VocabEntry>,
+        flags: u32,
+        bos_id: usize,
+        eos_id: usize,
+    ) -> Result<Self, FormatError> {
         let mut token_order = Vec::new();
+        let token_start = if flags & FLAG_GPT2_BPE != 0 { 0 } else { 3 };
         token_order
-            .try_reserve_exact(vocab.len().saturating_sub(3))
+            .try_reserve_exact(vocab.len().saturating_sub(token_start))
             .map_err(|_| FormatError::HeapAllocation)?;
-        token_order.extend(3..vocab.len());
-        token_order.sort_unstable_by_key(|&id| vocab[id].bytes[0]);
+        token_order.extend(token_start..vocab.len());
+        token_order.sort_unstable_by(|&a, &b| vocab[a].bytes.cmp(&vocab[b].bytes));
 
         let mut first_byte_offsets = [0usize; 257];
         let mut cursor = 0usize;
@@ -124,10 +174,33 @@ impl NxmTokenizer {
         }
         first_byte_offsets[256] = cursor;
 
+        let mut special_tokens = Vec::new();
+        special_tokens
+            .try_reserve_exact(vocab.len().min(64))
+            .map_err(|_| FormatError::HeapAllocation)?;
+        let mut byte_tokens = [usize::MAX; 256];
+        for (id, entry) in vocab.iter().enumerate().skip(token_start) {
+            if entry.score == BPE_SPECIAL_SENTINEL {
+                special_tokens.push(id);
+            } else if entry.bytes.len() == 1 {
+                byte_tokens[entry.bytes[0] as usize] = id;
+            }
+        }
+        if flags & FLAG_GPT2_BPE != 0 && byte_tokens.iter().any(|&id| id == usize::MAX) {
+            return Err(FormatError::InvalidHyperparams(
+                "GPT-2 BPE vocabulary must contain all 256 byte tokens",
+            ));
+        }
+
         Ok(Self {
             vocab,
             token_order,
+            special_tokens,
+            byte_tokens,
             first_byte_offsets,
+            gpt2_bpe: flags & FLAG_GPT2_BPE != 0,
+            bos_id,
+            eos_id,
         })
     }
 
@@ -136,7 +209,7 @@ impl NxmTokenizer {
         off: &mut usize,
         vocab_size: usize,
     ) -> Result<usize, FormatError> {
-        if !(4..=65536).contains(&vocab_size) {
+        if !(4..=MAX_VOCAB_SIZE).contains(&vocab_size) {
             return Err(FormatError::InvalidHyperparams("vocab_size out of range"));
         }
         let entry_bytes = core::mem::size_of::<VocabEntry>()
@@ -222,7 +295,7 @@ impl NxmTokenizer {
                 .try_reserve_exact(tlen)
                 .map_err(|_| FormatError::HeapAllocation)?;
             bytes.extend_from_slice(raw);
-            let text = String::from_utf8_lossy(raw).into_owned();
+            let text = token_text(raw)?;
             vocab.push(VocabEntry {
                 text,
                 bytes,
@@ -231,11 +304,197 @@ impl NxmTokenizer {
             *off = text_end;
         }
 
-        Self::with_index(vocab)
+        Self::with_index(vocab, 0, TOKEN_BOS, TOKEN_EOS)
     }
 
     pub fn vocab_size(&self) -> usize {
         self.vocab.len()
+    }
+
+    pub fn bos_id(&self) -> usize {
+        self.bos_id
+    }
+
+    pub fn eos_id(&self) -> usize {
+        self.eos_id
+    }
+
+    pub fn is_pad(&self, id: usize) -> bool {
+        !self.gpt2_bpe && id == TOKEN_PAD
+    }
+
+    pub fn supports_chatml(&self) -> bool {
+        self.gpt2_bpe
+            && self.find_token_bytes(b"<|im_start|>").is_some()
+            && self.find_token_bytes(b"<|im_sep|>").is_some()
+            && self.find_token_bytes(b"<|im_end|>").is_some()
+    }
+
+    fn find_token_bytes(&self, bytes: &[u8]) -> Option<usize> {
+        let first = *bytes.first()? as usize;
+        let start = self.first_byte_offsets[first];
+        let end = self.first_byte_offsets[first + 1];
+        self.token_order[start..end]
+            .binary_search_by(|&id| self.vocab[id].bytes.as_slice().cmp(bytes))
+            .ok()
+            .map(|slot| self.token_order[start + slot])
+    }
+
+    fn find_merged_token(&self, left: usize, right: usize) -> Option<usize> {
+        let left_bytes = &self.vocab[left].bytes;
+        let right_bytes = &self.vocab[right].bytes;
+        let total_len = left_bytes.len().checked_add(right_bytes.len())?;
+        if total_len > 512 {
+            return None;
+        }
+        let mut target = [0u8; 512];
+        target[..left_bytes.len()].copy_from_slice(left_bytes);
+        target[left_bytes.len()..total_len].copy_from_slice(right_bytes);
+        let first = target[0] as usize;
+        let start = self.first_byte_offsets[first];
+        let end = self.first_byte_offsets[first + 1];
+        let slot = self.token_order[start..end].binary_search_by(|&id| {
+            self.vocab[id]
+                .bytes
+                .as_slice()
+                .cmp(&target[..total_len])
+        });
+        let id = self.token_order[start + slot.ok()?];
+        let rank = self.vocab[id].score;
+        if rank.is_finite() && rank >= 0.0 && rank < f32::MAX {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    fn append_bpe_segment(&self, segment: &[u8], ids: &mut Vec<usize>) -> Result<(), &'static str> {
+        if segment.is_empty() {
+            return Ok(());
+        }
+        let mut pieces = Vec::new();
+        pieces
+            .try_reserve_exact(segment.len())
+            .map_err(|_| "Tokenizer allocation failed")?;
+        for &byte in segment {
+            pieces.push(self.byte_tokens[byte as usize]);
+        }
+
+        loop {
+            let mut best: Option<(usize, usize, f32)> = None;
+            for index in 0..pieces.len().saturating_sub(1) {
+                if let Some(merged) = self.find_merged_token(pieces[index], pieces[index + 1]) {
+                    let rank = self.vocab[merged].score;
+                    if best.map_or(true, |(_, _, best_rank)| rank < best_rank) {
+                        best = Some((index, merged, rank));
+                    }
+                }
+            }
+            let Some((index, merged, _)) = best else {
+                break;
+            };
+            pieces[index] = merged;
+            pieces.remove(index + 1);
+        }
+        ids.try_reserve(pieces.len())
+            .map_err(|_| "Tokenizer allocation failed")?;
+        ids.extend(pieces);
+        Ok(())
+    }
+
+    fn encode_gpt2_bpe(
+        &self,
+        prompt: &str,
+        add_bos: bool,
+        max_tokens: usize,
+    ) -> Result<Vec<usize>, &'static str> {
+        let input = prompt.as_bytes();
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(input.len().saturating_add(if add_bos { 1 } else { 0 }))
+            .map_err(|_| "Tokenizer allocation failed")?;
+        if add_bos {
+            ids.push(self.bos_id);
+        }
+
+        let mut cursor = 0usize;
+        while cursor < input.len() {
+            let next_special = self
+                .special_tokens
+                .iter()
+                .filter_map(|&id| {
+                    let bytes = &self.vocab[id].bytes;
+                    input[cursor..]
+                        .windows(bytes.len())
+                        .position(|window| window == bytes)
+                        .map(|offset| (cursor + offset, id, bytes.len()))
+                })
+                .min_by_key(|&(offset, _, _)| offset);
+            let segment_end = next_special.map_or(input.len(), |(offset, _, _)| offset);
+            self.encode_bpe_text(&input[cursor..segment_end], &mut ids)?;
+            cursor = segment_end;
+            if let Some((_, id, len)) = next_special {
+                ids.push(id);
+                cursor += len;
+            }
+        }
+        if ids.len() > max_tokens {
+            let keep_bos = add_bos && ids.first() == Some(&self.bos_id);
+            let keep_count = max_tokens.saturating_sub(if keep_bos { 1 } else { 0 });
+            let text_start = if keep_bos { 1 } else { 0 };
+            let text_len = ids.len().saturating_sub(text_start);
+            let drop_count = text_len.saturating_sub(keep_count);
+            ids.drain(text_start..text_start + drop_count);
+        }
+        Ok(ids)
+    }
+
+    fn encode_bpe_text(&self, input: &[u8], ids: &mut Vec<usize>) -> Result<(), &'static str> {
+        let mut start = 0usize;
+        while start < input.len() {
+            let mut end = start + 1;
+            let first = input[start];
+            let category = if first.is_ascii_whitespace() {
+                0
+            } else if first.is_ascii_digit() {
+                2
+            } else if first.is_ascii_alphabetic() || first >= 0x80 {
+                1
+            } else {
+                3
+            };
+            if category == 2 {
+                while end < input.len() && end - start < 3 && input[end].is_ascii_digit() {
+                    end += 1;
+                }
+            } else {
+                while end < input.len() {
+                    let byte = input[end];
+                    let next_category = if byte.is_ascii_whitespace() {
+                        0
+                    } else if byte.is_ascii_digit() {
+                        2
+                    } else if byte.is_ascii_alphabetic() || byte >= 0x80 {
+                        1
+                    } else {
+                        3
+                    };
+                    if next_category != category {
+                        break;
+                    }
+                    end += 1;
+                }
+            }
+            if category != 0
+                && start > 0
+                && input[start - 1] == b' '
+                && (category == 1 || category == 2 || category == 3)
+            {
+                start -= 1;
+            }
+            self.append_bpe_segment(&input[start..end], ids)?;
+            start = end;
+        }
+        Ok(())
     }
 
     /// Encode UTF-8 text into token IDs using longest-match over `.nxm` vocabulary
@@ -252,6 +511,9 @@ impl NxmTokenizer {
     ) -> Result<Vec<usize>, &'static str> {
         if max_tokens == 0 {
             return Ok(Vec::new());
+        }
+        if self.gpt2_bpe {
+            return self.encode_gpt2_bpe(prompt, add_bos, max_tokens);
         }
 
         let input_len = prompt
@@ -331,12 +593,17 @@ impl NxmTokenizer {
         if add_bos && self.vocab.len() > TOKEN_BOS {
             ids.push(TOKEN_BOS);
         }
-        ids.extend(encoded.into_iter().take(max_tokens.saturating_sub(ids.len())));
+        let available = max_tokens.saturating_sub(ids.len());
+        if encoded.len() > available {
+            ids.extend(encoded.into_iter().skip(encoded.len() - available));
+        } else {
+            ids.extend(encoded);
+        }
         Ok(ids)
     }
 
     pub fn decode_token(&self, id: usize) -> &str {
-        if id <= TOKEN_EOS || id >= self.vocab.len() {
+        if self.is_pad(id) || id == self.bos_id || id == self.eos_id || id >= self.vocab.len() {
             ""
         } else {
             &self.vocab[id].text
@@ -344,7 +611,7 @@ impl NxmTokenizer {
     }
 
     pub fn decode_bytes(&self, id: usize) -> &[u8] {
-        if id <= TOKEN_EOS {
+        if self.is_pad(id) || id == self.bos_id || id == self.eos_id {
             &[]
         } else {
             self.vocab
@@ -373,7 +640,7 @@ impl NxmTokenizer {
                 score: *score,
             })
             .collect();
-        let tokenizer = Self::with_index(vocab)
+        let tokenizer = Self::with_index(vocab, 0, TOKEN_BOS, TOKEN_EOS)
             .map_err(|_| "Tokenizer self-test allocation failed")?;
         if tokenizer.encode_limited("ab", true, 8)? != [TOKEN_BOS, 5] {
             return Err("Tokenizer Viterbi segmentation check failed");
@@ -383,6 +650,40 @@ impl NxmTokenizer {
         }
         if tokenizer.decode_bytes(5) != b" ab" {
             return Err("Tokenizer decode check failed");
+        }
+
+        let mut bpe_vocab = Vec::new();
+        for byte in 0..=u8::MAX {
+            bpe_vocab.push(VocabEntry {
+                text: String::from_utf8_lossy(&[byte]).into_owned(),
+                bytes: Vec::from([byte]),
+                score: f32::MAX,
+            });
+        }
+        for marker in ["<|im_start|>", "<|im_sep|>", "<|im_end|>", "<|endoftext|>"] {
+            bpe_vocab.push(VocabEntry {
+                text: String::from(marker),
+                bytes: Vec::from(marker.as_bytes()),
+                score: BPE_SPECIAL_SENTINEL,
+            });
+        }
+        bpe_vocab.push(VocabEntry {
+            text: String::from("ab"),
+            bytes: Vec::from(&b"ab"[..]),
+            score: 0.0,
+        });
+        let bos_id = 259;
+        let eos_id = 258;
+        let bpe = Self::with_index(bpe_vocab, FLAG_GPT2_BPE, bos_id, eos_id)
+            .map_err(|_| "BPE tokenizer self-test allocation failed")?;
+        if bpe.encode_limited("ab", false, 8)? != [260] {
+            return Err("GPT-2 BPE merge rank check failed");
+        }
+        if bpe.encode_limited("<|im_start|>", false, 8)? != [256] {
+            return Err("GPT-2 BPE special token check failed");
+        }
+        if !bpe.supports_chatml() || bpe.decode_bytes(260) != b"ab" {
+            return Err("GPT-2 BPE decode/chat marker check failed");
         }
         Ok(())
     }
