@@ -365,7 +365,7 @@ def main():
         code, body = https_req(f"{sbase}/api/v1/ai/unload", method="POST", headers=bearer)
         assert code == 200 and json.loads(body)["was_loaded"] is True
         code, body = https_req(f"{sbase}/api/v1/ai/load?path=/disk/BAD.GGF", method="POST", headers=bearer)
-        assert code == 400 and "GGUF" in body
+        assert code == 400 and "GGUF" in body, f"Expected GGUF rejection, got {code}: {body}"
         code, body = https_req(f"{sbase}/api/v1/ai/load?path=/disk/CORRUPT.NXM", method="POST", headers=bearer)
         assert code == 400 and "CRC-32" in body, f"Expected CRC-32 rejection, got {code}: {body}"
         code, body = https_req(f"{sbase}/api/v1/ai/load?path=/disk/MODEL.NXM", method="POST", headers=bearer)
