@@ -329,6 +329,14 @@ pub fn init() {
 
     // 4. Self-test IEEE CRC-32 ("123456789" -> 0xCBF43926)
     assert_eq!(crc32(b"123456789"), 0xCBF4_3926, "CRC-32 self-test failed!");
+    assert_eq!(
+        crate::security::sha256::crc32_update(
+            crc32(b"1234"),
+            b"56789"
+        ),
+        0xCBF4_3926,
+        "Incremental CRC-32 self-test failed!"
+    );
 
     // Draw CSPRNG bytes BEFORE locking SECURITY
     let mut tok_secret = [0u8; 32];

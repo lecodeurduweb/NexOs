@@ -126,9 +126,13 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 pub fn rmsnorm(out: &mut [f32], x: &[f32], weight: &[f32]) {
+    rmsnorm_eps(out, x, weight, 1e-5);
+}
+
+pub fn rmsnorm_eps(out: &mut [f32], x: &[f32], weight: &[f32], epsilon: f32) {
     let n = x.len();
     let ss = dot_f32(x, x) / (n as f32);
-    let inv = 1.0 / sqrtf(ss + 1e-5);
+    let inv = 1.0 / sqrtf(ss + epsilon);
     for i in 0..n {
         out[i] = weight[i] * (x[i] * inv);
     }

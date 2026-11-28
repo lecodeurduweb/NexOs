@@ -189,13 +189,41 @@ impl VirtioBlk {
             mmio_write(self.mmio_base, MMIO_QUEUE_NOTIFY, 0);
 
             let used = &*self.queue.used;
-            let mut timeout = 5_000_000u32;
+            let started = crate::arch::timer::read_cntpct();
+            let timeout_ticks = crate::arch::timer::read_cntfrq().max(1);
+            let mut spins = 0u32;
             while read_volatile(&used.idx) == self.queue.last_used_idx {
-                if timeout == 0 {
+                if crate::arch::timer::read_cntpct().saturating_sub(started) >= timeout_ticks {
+                    klog!(
+                        LogLevel::Error,
+                        "virtio-blk",
+                        "{} request timed out: lba={}, avail_idx={}, used_idx={}",
+                        if is_write { "write" } else { "read" },
+                        lba,
+                        self.queue.avail_idx,
+                        read_volatile(&used.idx)
+                    );
                     return Err(BlockError::IoError);
                 }
-                timeout -= 1;
+                spins = spins.wrapping_add(1);
                 core::hint::spin_loop();
+                if spins & 0x3FFF == 0 && crate::scheduler::is_active() {
+                    crate::scheduler::yield_now();
+                }
+            }
+            arch::dsb_sy();
+            let used_slot = (self.queue.last_used_idx as usize) % QUEUE_SIZE;
+            let completed = read_volatile(&used.ring[used_slot]);
+            if completed.id != 0 {
+                klog!(
+                    LogLevel::Error,
+                    "virtio-blk",
+                    "{} request returned unexpected descriptor id {} for lba={}",
+                    if is_write { "write" } else { "read" },
+                    completed.id,
+                    lba
+                );
+                return Err(BlockError::IoError);
             }
             self.queue.last_used_idx = self.queue.last_used_idx.wrapping_add(1);
 
@@ -206,6 +234,14 @@ impl VirtioBlk {
 
             let status = read_volatile(status_va as *const u8);
             if status != 0 {
+                klog!(
+                    LogLevel::Error,
+                    "virtio-blk",
+                    "{} request completed with status {} at lba={}",
+                    if is_write { "write" } else { "read" },
+                    status,
+                    lba
+                );
                 return Err(BlockError::IoError);
             }
 

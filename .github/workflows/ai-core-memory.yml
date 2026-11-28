@@ -1,0 +1,71 @@
+name: AI Core Memory Validation
+
+on:
+  push:
+    branches:
+      - lecodeurduweb-finish-ai-core-pi4
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arm64-qemu:
+    name: ARM64 build, allocator tests, and QEMU stress
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            qemu-system-arm \
+            iproute2 \
+            python3
+
+      - name: Install Rust toolchain and ARM64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-none
+
+      - name: Run ARM64 builds and QEMU suite
+        run: |
+          mkdir -p logs
+          set -o pipefail
+          python3 tests/run_all.py 2>&1 | tee logs/arm64-qemu-suite.log
+
+      - name: Run Python unit tests
+        run: |
+          mkdir -p logs
+          set -o pipefail
+          python3 -m unittest discover -s tests -p 'test_*.py' -v 2>&1 | tee logs/python-unit-tests.log
+
+      - name: Build and run physical-memory saturation test
+        run: |
+          mkdir -p logs build/qemu_virt
+          set -o pipefail
+          RUSTFLAGS="-C relocation-model=static -C code-model=small -C link-arg=-Tarch/arm64/boards/qemu_virt/linker.ld" \
+            cargo build --release --no-default-features \
+              --features "board-qemu-virt,ai-arena-memory-stress" \
+              --target aarch64-unknown-none 2>&1 | tee logs/ai-arena-stress-build.log
+          aarch64-linux-gnu-objcopy -O binary \
+            target/aarch64-unknown-none/release/nexos-kernel \
+            build/qemu_virt/nexos-qemu.bin
+          python3 tests/test_ai_arena_stress.py 2>&1 | tee logs/ai-arena-stress-qemu.log
+
+      - name: Upload validation logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-core-memory-validation-${{ github.run_id }}
+          if-no-files-found: warn
+          path: |
+            logs/
+            build/qemu_virt/nexos-qemu.elf
+            build/qemu_virt/nexos-qemu.bin
+            build/rpi4/kernel8.img

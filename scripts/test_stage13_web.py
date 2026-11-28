@@ -95,8 +95,13 @@ def wait_for_markers(fd, markers, timeout=45.0):
 
 
 def main():
-    # Start from a clean unprovisioned FAT32 disk image
-    subprocess.run(["python3", "scripts/mk_test_disk.py"], check=True)
+    real_model_test = os.environ.get("NEXOS_REAL_MODEL_TEST") == "1"
+    qwen_model_test = os.environ.get("NEXOS_QWEN_MODEL_TEST") == "1"
+    if not real_model_test:
+        subprocess.run(["python3", "scripts/mk_test_disk.py"], check=True)
+    else:
+        assert os.path.isfile("build/test_disk.img"), "Expected the pretrained-model FAT32 disk"
+        print("[REAL MODEL] using externally verified pretrained model disk")
 
     master, slave = pty.openpty()
     proc = subprocess.Popen(["./run.sh"], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
@@ -303,6 +308,8 @@ def main():
         assert code == 200
         ai_st = json.loads(body)
         assert ai_st["initialized"] is True and ai_st["neon_verified"] is True and ai_st["model_loaded"] is True
+        if real_model_test:
+            print("[REAL MODEL STATUS] " + json.dumps(ai_st, sort_keys=True))
 
         code, body = https_req(f"{sbase}/api/v1/ai/agents", headers=bearer)
         assert code == 200
@@ -318,15 +325,85 @@ def main():
         diagnosis = json.loads(body)
         assert diagnosis["agent"] == "memory" and "pa_bits" in diagnosis["observation"]
 
+        chat_prompt = "Explique simplement ce qu'est un ordinateur." if qwen_model_test else (
+            "Once upon a time" if real_model_test else "nexos status"
+        )
         code, body = https_req(
             f"{sbase}/api/v1/ai/chat",
             method="POST",
             headers=bearer,
-            data=json.dumps({"prompt": "check network"}).encode(),
+            data=json.dumps(
+                {"prompt": chat_prompt, "max_tokens": 24 if real_model_test else 1}
+            ).encode(),
         )
         assert code == 200
         chat = json.loads(body)
-        assert chat["agent"] == "network" and chat["llm_required_for_natural_language"] is True
+        assert chat["mode"] == "model_inference"
+        if real_model_test:
+            assert chat["generated_tokens"] >= 2 and chat["output"].strip()
+            assert "arm64 neon q8 inference engine active" not in chat["output"].lower()
+            print(
+                "[REAL MODEL GENERATION] "
+                + json.dumps(
+                    {
+                        "generated_tokens": chat["generated_tokens"],
+                        "output": chat["output"],
+                        "elapsed_ms": chat.get("elapsed_ms"),
+                    },
+                    ensure_ascii=True,
+                )
+            )
+        else:
+            assert chat["generated_tokens"] == 1 and chat["output"].startswith(" arm64")
+        conversation_id = chat["conversation_id"]
+
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/chat",
+            method="POST",
+            headers=bearer,
+            data=json.dumps(
+                {
+                    "prompt": "Dans ton tour precedent, quelle machine as-tu expliquee ?" if qwen_model_test else "status",
+                    "conversation_id": conversation_id,
+                    "max_tokens": 8,
+                }
+            ).encode(),
+        )
+        assert code == 200
+        followup = json.loads(body)
+        assert followup["conversation_id"] == conversation_id
+        assert followup["mode"] == "model_inference" and followup["generated_tokens"] > 0
+        if real_model_test:
+            assert followup["output"].strip()
+
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/chat",
+            method="POST",
+            headers=bearer,
+            data=json.dumps({"prompt": "status", "max_tokens": -1}).encode(),
+        )
+        assert code == 400 and json.loads(body)["error"] == "invalid_max_tokens"
+
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/chat",
+            method="POST",
+            headers=bearer,
+            data=json.dumps({"prompt": "?"}).encode(),
+        )
+        if real_model_test:
+            short_chat = json.loads(body)
+            assert code == 200 and short_chat["mode"] == "model_inference"
+            assert short_chat["generated_tokens"] > 0
+        else:
+            assert code == 422 and json.loads(body)["error"] == "unsupported_input"
+
+        code, _ = https_req(
+            f"{sbase}/api/v1/ai/chat",
+            method="POST",
+            headers=bearer,
+            data=json.dumps({"prompt": "x" * 1025}).encode(),
+        )
+        assert code == 400
 
         code, body = https_req(f"{sbase}/api/v1/ai/memory", headers=bearer)
         assert code == 200
@@ -353,7 +430,20 @@ def main():
         code, body = https_req(f"{sbase}/api/v1/ai/infer?prompt=nexos%20status", method="POST", headers=bearer)
         assert code == 200
         ai_inf = json.loads(body)
-        assert "arm64 neon q8 inference engine active" in ai_inf["output"]
+        if real_model_test:
+            assert ai_inf["output"].strip()
+            print(
+                "[REAL MODEL INFER] "
+                + json.dumps(
+                    {
+                        "output": ai_inf["output"],
+                        "elapsed_ms": ai_inf.get("elapsed_ms"),
+                    },
+                    ensure_ascii=True,
+                )
+            )
+        else:
+            assert "arm64 neon q8 inference engine active" in ai_inf["output"]
 
         code, body = https_req(f"{sbase}/api/v1/ai/bench", method="POST", headers=bearer)
         assert code == 200
@@ -364,8 +454,21 @@ def main():
         assert code == 403
         code, body = https_req(f"{sbase}/api/v1/ai/unload", method="POST", headers=bearer)
         assert code == 200 and json.loads(body)["was_loaded"] is True
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/chat",
+            method="POST",
+            headers=bearer,
+            data=json.dumps({"prompt": "nexos status"}).encode(),
+        )
+        assert code == 503 and json.loads(body)["error"] == "model_unavailable"
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/load?path=/disk/MODEL.NXM",
+            method="POST",
+            headers=bearer,
+        )
+        assert code == 200 and json.loads(body)["loaded"] is True
         code, body = https_req(f"{sbase}/api/v1/ai/load?path=/disk/BAD.GGF", method="POST", headers=bearer)
-        assert code == 400 and "GGUF" in body
+        assert code == 400 and "GGUF" in body, f"Expected GGUF rejection, got {code}: {body}"
         code, body = https_req(f"{sbase}/api/v1/ai/load?path=/disk/CORRUPT.NXM", method="POST", headers=bearer)
         assert code == 400 and "CRC-32" in body, f"Expected CRC-32 rejection, got {code}: {body}"
         code, body = https_req(f"{sbase}/api/v1/ai/load?path=/disk/MODEL.NXM", method="POST", headers=bearer)
