@@ -137,7 +137,7 @@ assert "FAT32 write+readback+mkdir/rm+sync verified" in txt
 assert "Stage 12 verified" in txt
 assert "AArch64 NEON SIMD kernels verified" in txt
 assert "Dedicated AI arena self-test passed" in txt, "AI arena allocation/saturation self-test failed!"
-assert "Auto-loaded model: /disk/MODEL.NXM" in txt
+assert "Auto-loaded model: /disk/MODEL.NXM" in txt, f"AI model auto-load missing. QEMU UART output:\n{txt}"
 assert "NexOS 0.1.0 aarch64 headless-server (userspace EL0)" in txt
 assert "mmaptest OK" in txt
 assert "ipctest OK: hello-ipc-el0" in txt
