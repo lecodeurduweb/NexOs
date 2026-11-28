@@ -1,6 +1,6 @@
 # NexOS AI Core — Architecture & Conception (`docs/AI_CORE_DESIGN.md`)
 
-> **État d'implémentation** : **`TESTÉ (QEMU)`** *(Cible Raspberry Pi 4 : `COMPILÉ / NON TESTÉ SUR MATÉRIEL`)*
+> **État d'implémentation** : moteur `.nxm` Q8_0 et API de conversation implémentés. La CI ARM64/QEMU est la référence de validation pour chaque révision ; le modèle pré-entraîné et le Raspberry Pi 4 physique restent non validés.
 >
 > **Architecture retenue** : Moteur d'inférence **100 % natif ARM64 en Rust `no_std` + assembleur AArch64 NEON SIMD** (`ai_core/` + `arch/arm64/neon_gemv.S`), sans aucune dépendance à Linux, Python, POSIX `libc`, ou `llama.cpp` à l'exécution.
 
@@ -16,8 +16,8 @@
 ## 2. Pipeline Transformer Causal (`ai_core/model.rs`)
 
 1. **Format binaire `.nxm` v1 (`ai_core/format.rs`)** : en-tête 64 octets (`NXM1`), hyperparamètres (`vocab_size`, `dim`, `hidden_dim`, `n_layers`, `n_heads`, `n_kv_heads`, `max_seq`, `quant_type=Q8_0`, `rope_theta`, `flags`).
-2. **Détection GGUF diagnostique (`inspect_gguf`)** : si un fichier externe `.gguf` est soumis, NexOS détecte sa version et son nombre de tenseurs et retourne une erreur explicite sans dépendance C++ tierce.
-3. **Tokenizer (`ai_core/tokenizer.rs`)** : table de vocabulaire UTF-8 intégrée dans `.nxm`, encodage greedy longest-match avec fallback octet.
+2. **Détection GGUF diagnostique (`inspect_gguf`)** : le noyau détecte un GGUF reçu à la place d'un `.nxm` et le rejette explicitement. La conversion est un outil hôte hors-ligne (`scripts/convert_to_nxm.py`), limité à GGUF v2/v3 `llama` et aux poids F32/F16/Q8_0.
+3. **Tokenizer (`ai_core/tokenizer.rs`)** : vocabulaire intégré au `.nxm`; segmentation Viterbi guidée par les scores, espace SentencePiece et tokens byte-fallback.
 4. **Blocs Transformer (`forward_token`)** :
    - Déquantification de plongement (`tok_emb`).
    - Par couche : `RMSNorm` (`fsqrt` matériel AArch64), projections `Wq/Wk/Wv` via NEON Q8_0 GEMV, encodage positionnel rotatif (**RoPE** précalculé), cache **KV** par couche, attention causale GQA/MHA (`dot_f32` + `softmax`), projection `Wo` + résiduel, puis FFN **SwiGLU** (`w2(silu(w1(norm(x))) * w3(norm(x)))`).
@@ -35,9 +35,14 @@
 - L'allocateur physique maintient des bitmaps séparés pour disponibilité, allocation et propriété AI. Les chemins de libération noyau et AI sont distincts : `free_frame` refuse les cadres AI, et `free_ai_frame` refuse les cadres noyau, réservés, hors RAM, non alloués ou déjà libérés.
 - L'arène utilise une plage virtuelle EL1 propre (`0x0000_3000_0000_0000`), réserve les cadres physiques au fur et à mesure, les mappe sans remplacer une traduction existante, et préserve `max(128 Mio, 25 % des cadres RAM détectés)`, plus une marge de 17 Mio pour les tables de pages du mapping 4 Kio.
 - La limite virtuelle est configurable jusqu'à 8 Gio (5 Gio par défaut). Le plafond du heap noyau reste 64 Mio. Les allocations de l'arène sont alignées, initialisées à zéro, libérables et les pages libres en fin d'arène peuvent être désallouées.
-- **Validation / limites** : CI ARM64, suite QEMU, test de saturation physique simulée sous QEMU et build de l'image Pi 4 passent sur `4fdf6bf`. Le modèle QEMU reste synthétique ; les poids pré-entraînés représentatifs, la qualité des réponses et les essais sur Pi 4 physique restent à valider.
+- **Validation / limites** : le modèle embarqué par `scripts/mk_test_model.py` est synthétique et valide le chemin de calcul, pas la qualité d'un modèle entraîné. Aucun modèle pré-entraîné n'a été validé de bout en bout ; Q4 n'est pas pris en charge. La validation Pi 4 physique reste à faire. Les résultats CI doivent être consultés sur le SHA exact avant de déclarer la suite validée.
 
-## 4. Mesures Vérifiées (QEMU `virt`, Cortex-A72)
+## 4. API de conversation
+
+- `POST /api/v1/ai/chat` utilise le modèle `.nxm` chargé, retourne `503 model_unavailable` si aucun modèle n'est chargé, et accepte `prompt`, `max_tokens` ainsi qu'un `conversation_id` numérique dans le corps JSON.
+- L'historique est volatil et borné à 8 conversations, 6 tours chacune et 4 Kio de contexte ; il est isolé par utilisateur. Ce n'est pas un mode diagnostic ni une preuve de qualité conversationnelle.
+
+## 5. Mesures de référence (QEMU `virt`, Cortex-A72)
 
 - Modèle de validation `/disk/MODEL.NXM` (`103 262 B`, `dim=64`, `hidden=128`, `2` couches, `4` têtes, `vocab=64`, `Q8_0`) :
   - La mesure précédente de **`168 KiB`** et le débit **`429.05 – 488.35 tok/s`** sont des références QEMU antérieures à l'ajout du comptage mémoire complet du tokenizer et des buffers ; elles doivent être remesurées après compilation.

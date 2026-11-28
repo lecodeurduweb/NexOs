@@ -2,7 +2,7 @@
 
 ## 1. Générer & Embarquer un Modèle `.nxm` v1
 
-Le générateur hors-ligne `scripts/mk_test_model.py` produit un modèle Transformer `.nxm` v1 quantifié `Q8_0` (sans aucune dépendance Python à l'intérieur de NexOS) :
+Le générateur hors-ligne `scripts/mk_test_model.py` produit un petit modèle **synthétique** `.nxm` v1 quantifié `Q8_0`, uniquement destiné aux tests du pipeline. Il ne contient pas les poids d'un modèle pré-entraîné et ne démontre pas la qualité de réponses utiles :
 
 ```bash
 python3 scripts/mk_test_model.py build/MODEL.NXM
@@ -16,6 +16,8 @@ Le heap noyau reste plafonné à 64 Mio. Les poids, le cache KV et les buffers d
 
 Le chargeur lit et parse le fichier par blocs FAT32, met à jour le CRC-32 au fil de l'eau et place les tenseurs directement dans l'arène : il ne conserve pas de copie complète du modèle, ni dans le heap ni dans l'arène. Le tokenizer reste sur le heap et son estimation mémoire est vérifiée avant sa construction.
 Les prompts d'inférence sont limités à 4 096 octets, et le contexte d'entrée est tronqué pour réserver la place aux tokens de sortie demandés (64 au maximum).
+
+Pour convertir hors-ligne un modèle pris en charge, utiliser `scripts/convert_to_nxm.py`. Le support est restreint à GGUF v2/v3 de type `llama` avec tenseurs F32, F16 ou Q8_0. Le format runtime est Q8_0 ; Q4 n'est pas pris en charge. La conversion nécessite de la mémoire hôte proportionnelle aux poids et ne se déroule pas dans NexOS.
 
 ## 2. Utilisation depuis le Shell EL0 (`nexos#`, via `SYS_AI_CMD = 29`)
 
@@ -45,6 +47,14 @@ Tous les appels nécessitent une authentification valide (`Basic` ou `Bearer <to
   curl -k -X POST -H "Authorization: Bearer $TOKEN" \
     "https://127.0.0.1:18443/api/v1/ai/infer?prompt=nexos%20status&max_tokens=24"
   ```
+- **Conversation modèle (`POST`)** :
+  ```bash
+  curl -k -X POST -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"prompt":"nexos status","max_tokens":24}' \
+    https://127.0.0.1:18443/api/v1/ai/chat
+  ```
+  La réponse contient un `conversation_id` à renvoyer dans les tours suivants. L'historique est volatil et borné ; sans modèle chargé, l'API retourne `503 model_unavailable`.
 - **Benchmark NEON Q8_0 (`POST`)** :
   ```bash
   curl -k -X POST -H "Authorization: Bearer $TOKEN" https://127.0.0.1:18443/api/v1/ai/bench

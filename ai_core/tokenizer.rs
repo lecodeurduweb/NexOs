@@ -1,4 +1,4 @@
-//! Greedy Longest-Match + Byte-Fallback Tokenizer for `.nxm` Models.
+//! Score-based Viterbi + Byte-Fallback Tokenizer for `.nxm` Models.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -34,12 +34,19 @@ impl NxmTokenizer {
     where
         F: FnMut(&mut [u8]) -> Result<(), FormatError>,
     {
+        if !(4..=65536).contains(&vocab_size) {
+            return Err(FormatError::InvalidHyperparams("vocab_size out of range"));
+        }
         let entry_bytes = core::mem::size_of::<VocabEntry>()
             .checked_mul(vocab_size)
             .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
         let mut estimated_bytes = entry_bytes
             .checked_add(256 * core::mem::size_of::<Option<usize>>())
-            .and_then(|n| n.checked_add(vocab_size * core::mem::size_of::<usize>()))
+            .and_then(|n| {
+                vocab_size
+                    .checked_mul(core::mem::size_of::<usize>())
+                    .and_then(|token_order_bytes| n.checked_add(token_order_bytes))
+            })
             .and_then(|n| n.checked_add(257 * core::mem::size_of::<usize>()))
             .and_then(|n| n.checked_add(128))
             .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
@@ -143,11 +150,20 @@ impl NxmTokenizer {
         off: &mut usize,
         vocab_size: usize,
     ) -> Result<usize, FormatError> {
+        if !(4..=65536).contains(&vocab_size) {
+            return Err(FormatError::InvalidHyperparams("vocab_size out of range"));
+        }
         let entry_bytes = core::mem::size_of::<VocabEntry>()
             .checked_mul(vocab_size)
             .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
         let mut bytes = entry_bytes
             .checked_add(256 * core::mem::size_of::<Option<usize>>())
+            .and_then(|n| {
+                vocab_size
+                    .checked_mul(core::mem::size_of::<usize>())
+                    .and_then(|token_order_bytes| n.checked_add(token_order_bytes))
+            })
+            .and_then(|n| n.checked_add(257 * core::mem::size_of::<usize>()))
             .and_then(|n| n.checked_add(128))
             .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
 
@@ -161,6 +177,11 @@ impl NxmTokenizer {
                 return Err(FormatError::InvalidHyperparams("token score must be finite"));
             }
             let text_len = u16::from_le_bytes(header[4..6].try_into().unwrap()) as usize;
+            if text_len == 0 || text_len > 256 {
+                return Err(FormatError::InvalidHyperparams(
+                    "token length must be between 1 and 256 bytes",
+                ));
+            }
             let text_end = header_end
                 .checked_add(text_len)
                 .ok_or(FormatError::InvalidHyperparams("tokenizer offset overflow"))?;
@@ -181,40 +202,56 @@ impl NxmTokenizer {
 
     #[inline(never)]
     pub fn parse(data: &[u8], off: &mut usize, vocab_size: usize) -> Result<Self, FormatError> {
-        let mut vocab = Vec::with_capacity(vocab_size);
-        let mut byte_tokens = alloc::vec![None; 256];
+        if !(4..=65536).contains(&vocab_size) {
+            return Err(FormatError::InvalidHyperparams("vocab_size out of range"));
+        }
+        let mut vocab = Vec::new();
+        vocab
+            .try_reserve_exact(vocab_size)
+            .map_err(|_| FormatError::HeapAllocation)?;
+        let mut byte_tokens = Vec::new();
+        byte_tokens
+            .try_reserve_exact(256)
+            .map_err(|_| FormatError::HeapAllocation)?;
+        byte_tokens.resize(256, None);
 
         for id in 0..vocab_size {
-            let score_b: [u8; 4] = data
-                .get(*off..*off + 4)
-                .ok_or(FormatError::TruncatedData)?
-                .try_into()
-                .map_err(|_| FormatError::TruncatedData)?;
-            let score = f32::from_le_bytes(score_b);
-            *off += 4;
-
-            let len_b: [u8; 2] = data
-                .get(*off..*off + 2)
-                .ok_or(FormatError::TruncatedData)?
-                .try_into()
-                .map_err(|_| FormatError::TruncatedData)?;
-            let tlen = u16::from_le_bytes(len_b) as usize;
-            *off += 2;
-
+            let header_end = off
+                .checked_add(6)
+                .ok_or(FormatError::InvalidHyperparams("tokenizer offset overflow"))?;
+            let header = data.get(*off..header_end).ok_or(FormatError::TruncatedData)?;
+            let score = f32::from_le_bytes(header[..4].try_into().unwrap());
+            if !score.is_finite() {
+                return Err(FormatError::InvalidHyperparams("token score must be finite"));
+            }
+            let tlen = u16::from_le_bytes(header[4..6].try_into().unwrap()) as usize;
+            if tlen == 0 || tlen > 256 {
+                return Err(FormatError::InvalidHyperparams(
+                    "token length must be between 1 and 256 bytes",
+                ));
+            }
+            let text_end = header_end
+                .checked_add(tlen)
+                .ok_or(FormatError::InvalidHyperparams("tokenizer offset overflow"))?;
             let raw = data
-                .get(*off..*off + tlen)
+                .get(header_end..text_end)
                 .ok_or(FormatError::TruncatedData)?;
-            *off += tlen;
 
             if raw.len() == 1 && id >= 3 {
                 byte_tokens[raw[0] as usize] = Some(id);
             }
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(tlen)
+                .map_err(|_| FormatError::HeapAllocation)?;
+            bytes.extend_from_slice(raw);
             let text = String::from_utf8_lossy(raw).into_owned();
             vocab.push(VocabEntry {
                 text,
-                bytes: Vec::from(raw),
+                bytes,
                 score,
             });
+            *off = text_end;
         }
 
         Self::with_index(vocab, byte_tokens)
@@ -240,12 +277,34 @@ impl NxmTokenizer {
             return Ok(Vec::new());
         }
 
-        let mut input = Vec::with_capacity(prompt.len().saturating_add(1));
+        let input_len = prompt
+            .len()
+            .checked_add(1)
+            .ok_or("Tokenizer input size overflow")?;
+        let state_len = input_len
+            .checked_add(1)
+            .ok_or("Tokenizer input size overflow")?;
+        let mut input = Vec::new();
+        input
+            .try_reserve_exact(input_len)
+            .map_err(|_| "Tokenizer allocation failed")?;
         input.push(b' ');
         input.extend_from_slice(prompt.as_bytes());
-        let mut best_score = alloc::vec![f64::NEG_INFINITY; input.len() + 1];
-        let mut previous_pos = alloc::vec![usize::MAX; input.len() + 1];
-        let mut previous_token = alloc::vec![usize::MAX; input.len() + 1];
+        let mut best_score = Vec::new();
+        best_score
+            .try_reserve_exact(state_len)
+            .map_err(|_| "Tokenizer allocation failed")?;
+        best_score.resize(state_len, f64::NEG_INFINITY);
+        let mut previous_pos = Vec::new();
+        previous_pos
+            .try_reserve_exact(state_len)
+            .map_err(|_| "Tokenizer allocation failed")?;
+        previous_pos.resize(state_len, usize::MAX);
+        let mut previous_token = Vec::new();
+        previous_token
+            .try_reserve_exact(state_len)
+            .map_err(|_| "Tokenizer allocation failed")?;
+        previous_token.resize(state_len, usize::MAX);
         best_score[0] = 0.0;
 
         for pos in 0..input.len() {
@@ -274,6 +333,9 @@ impl NxmTokenizer {
         }
 
         let mut encoded = Vec::new();
+        encoded
+            .try_reserve_exact(input.len())
+            .map_err(|_| "Tokenizer allocation failed")?;
         let mut pos = input.len();
         while pos > 0 {
             let id = previous_token[pos];
@@ -286,7 +348,9 @@ impl NxmTokenizer {
         }
         encoded.reverse();
 
-        let mut ids = Vec::with_capacity(max_tokens.min(encoded.len().saturating_add(1)));
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(max_tokens.min(encoded.len().saturating_add(1)))
+            .map_err(|_| "Tokenizer allocation failed")?;
         if add_bos && self.vocab.len() > TOKEN_BOS {
             ids.push(TOKEN_BOS);
         }
