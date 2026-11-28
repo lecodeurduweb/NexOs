@@ -19,6 +19,8 @@ import os
 import struct
 import sys
 import zlib
+import tempfile
+import shutil
 from functools import lru_cache
 from typing import Any, BinaryIO
 
@@ -494,6 +496,125 @@ def _dequant_ggml_tensor(raw: bytes, ttype: int, n_elems: int) -> list[float]:
     raise ValueError(f"Unsupported GGML tensor type {ttype} (supported: F32=0, F16=1, Q8_0=8)")
 
 
+def _write_tokenizer_entry(output, text: str, score: float) -> None:
+    raw = encode_token_bytes(text, gpt2_bpe=False)
+    if not raw or len(raw) > 256:
+        raise ValueError(f"Tokenizer piece length must be 1..256 bytes: {text!r}")
+    output.write(struct.pack("<fH", float(score), len(raw)))
+    output.write(raw)
+
+
+def _stream_matrix_q8(
+    source,
+    output,
+    tensors: dict[str, tuple[tuple[int, ...], int, int]],
+    data_start: int,
+    name: str,
+    expected_dims: tuple[int, ...],
+) -> None:
+    dims, tensor_type, offset = tensors[name]
+    if tuple(dims) != expected_dims:
+        raise ValueError(
+            f"Tensor {name} has dimensions {tuple(dims)}, expected {expected_dims}"
+        )
+    n_elems = 1
+    for dim in dims:
+        n_elems *= dim
+    if n_elems % Q8_BLOCK_ELEMS:
+        raise ValueError(f"Tensor {name} element count must be a multiple of 32")
+    source.seek(data_start + offset)
+
+    if tensor_type == GGML_TYPE_Q8_0:
+        blocks = n_elems // Q8_BLOCK_ELEMS
+        for _ in range(blocks):
+            raw = source.read(34)
+            if len(raw) != 34:
+                raise ValueError(f"Truncated GGML Q8_0 tensor {name}")
+            source_scale = struct.unpack_from("<e", raw, 0)[0]
+            source_qs = struct.unpack_from("<32b", raw, 2)
+            values = [float(source_scale) * q for q in source_qs]
+            max_abs = max(abs(value) for value in values)
+            scale = max_abs / 127.0 if max_abs > 1e-12 else 0.0
+            qs = [
+                max(-127, min(127, int(round(value / scale)))) if scale > 0 else 0
+                for value in values
+            ]
+            output.write(struct.pack("<f32b", scale, *qs))
+        return
+
+    for base in range(0, n_elems, Q8_BLOCK_ELEMS):
+        count = min(Q8_BLOCK_ELEMS, n_elems - base)
+        if tensor_type == GGML_TYPE_F32:
+            raw = source.read(count * 4)
+            if len(raw) != count * 4:
+                raise ValueError(f"Truncated F32 tensor {name}")
+            values = list(struct.unpack(f"<{count}f", raw))
+        elif tensor_type == GGML_TYPE_F16:
+            raw = source.read(count * 2)
+            if len(raw) != count * 2:
+                raise ValueError(f"Truncated F16 tensor {name}")
+            values = list(struct.unpack(f"<{count}e", raw))
+        else:
+            raise ValueError(f"Unsupported tensor {name} type {tensor_type}")
+        if count != Q8_BLOCK_ELEMS:
+            raise ValueError(f"Tensor {name} has an incomplete final Q8_0 block")
+        max_abs = max(abs(value) for value in values)
+        scale = max_abs / 127.0 if max_abs > 1e-12 else 0.0
+        qs = [
+            max(-127, min(127, int(round(value / scale)))) if scale > 0 else 0
+            for value in values
+        ]
+        output.write(struct.pack("<f32b", scale, *qs))
+
+
+def _stream_rms(
+    source,
+    output,
+    tensors: dict[str, tuple[tuple[int, ...], int, int]],
+    data_start: int,
+    name: str,
+    count: int,
+) -> None:
+    dims, tensor_type, offset = tensors[name]
+    if tuple(dims) != (count,) or tensor_type not in (GGML_TYPE_F32, GGML_TYPE_F16):
+        raise ValueError(f"Tensor {name} dimensions/type are invalid")
+    source.seek(data_start + offset)
+    if tensor_type == GGML_TYPE_F32:
+        raw = source.read(count * 4)
+        if len(raw) != count * 4:
+            raise ValueError(f"Truncated RMSNorm tensor {name}")
+        values = list(struct.unpack(f"<{count}f", raw))
+    else:
+        raw = source.read(count * 2)
+        if len(raw) != count * 2:
+            raise ValueError(f"Truncated RMSNorm tensor {name}")
+        values = list(struct.unpack(f"<{count}e", raw))
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError(f"RMSNorm tensor {name} contains non-finite values")
+    output.write(struct.pack(f"<{count}f", *values))
+
+
+def _stream_f32_bias(
+    source,
+    output,
+    tensors: dict[str, tuple[tuple[int, ...], int, int]],
+    data_start: int,
+    name: str,
+    count: int,
+) -> None:
+    dims, tensor_type, offset = tensors[name]
+    if tuple(dims) != (count,) or tensor_type != GGML_TYPE_F32:
+        raise ValueError(f"Tensor {name} dimensions/type are invalid")
+    source.seek(data_start + offset)
+    raw = source.read(count * 4)
+    if len(raw) != count * 4:
+        raise ValueError(f"Truncated bias tensor {name}")
+    values = list(struct.unpack(f"<{count}f", raw))
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError(f"Bias tensor {name} contains non-finite values")
+    output.write(raw)
+
+
 def convert_from_gguf(path: str) -> bytes:
     with open(path, "rb") as f:
         magic = f.read(4)
@@ -618,6 +739,161 @@ def convert_from_gguf(path: str) -> bytes:
         )
 
 
+def convert_from_gguf_file(input_path: str, output_path: str) -> dict[str, Any]:
+    with open(input_path, "rb") as source:
+        magic = source.read(4)
+        if magic != GGUF_MAGIC:
+            raise ValueError(f"Not a GGUF file: {magic!r}")
+        version, tensor_count, kv_count = struct.unpack("<IQQ", source.read(20))
+        if version not in (2, 3):
+            raise ValueError(f"Unsupported GGUF version {version}")
+
+        kv: dict[str, Any] = {}
+        for _ in range(kv_count):
+            key = _gguf_read_str(source)
+            value_type = struct.unpack("<I", source.read(4))[0]
+            kv[key] = _gguf_read_val(source, value_type)
+
+        arch = kv.get("general.architecture", "llama")
+        dim = int(kv[f"{arch}.embedding_length"])
+        hidden_dim = int(kv[f"{arch}.feed_forward_length"])
+        n_layers = int(kv[f"{arch}.block_count"])
+        n_heads = int(kv[f"{arch}.attention.head_count"])
+        n_kv_heads = int(kv.get(f"{arch}.attention.head_count_kv", n_heads))
+        head_dim = dim // n_heads
+        kv_dim = n_kv_heads * head_dim
+        max_seq = min(4096, int(kv.get(f"{arch}.context_length", 512)))
+        rope_theta = float(kv.get(f"{arch}.rope.freq_base", 10000.0))
+        rms_epsilon = float(kv.get(f"{arch}.attention.layer_norm_rms_epsilon", 1e-5))
+
+        tokens = kv["tokenizer.ggml.tokens"]
+        scores = kv.get("tokenizer.ggml.scores", [0.0] * len(tokens))
+        token_types = kv.get("tokenizer.ggml.token_type", [1] * len(tokens))
+        merges = kv.get("tokenizer.ggml.merges", [])
+        if arch not in ("llama", "qwen2"):
+            raise ValueError(f"Unsupported GGUF architecture {arch!r}; supported: llama, qwen2")
+        if len(scores) != len(tokens) or len(token_types) != len(tokens):
+            raise ValueError("Tokenizer metadata lengths do not match token vocabulary")
+
+        tokenizer_model = kv.get("tokenizer.ggml.model", "llama")
+        gpt2_bpe = tokenizer_model in ("gpt2", "bpe")
+        if gpt2_bpe:
+            if not merges:
+                raise ValueError("GGUF BPE model has no tokenizer.ggml.merges metadata")
+            vocab = build_gpt2_bpe_vocab(tokens, token_types, merges)
+        else:
+            if tokenizer_model not in ("llama", "spm"):
+                raise ValueError(f"Unsupported GGUF tokenizer {tokenizer_model!r}")
+            vocab = [(str(tokens[i]), float(scores[i])) for i in range(len(tokens))]
+        bos_id = int(kv.get("tokenizer.ggml.bos_token_id", 1))
+        eos_id = int(kv.get("tokenizer.ggml.eos_token_id", 2))
+        no_bos = kv.get("tokenizer.ggml.add_bos_token", True) is False
+
+        tensors = {}
+        for _ in range(tensor_count):
+            name = _gguf_read_str(source)
+            ndims = struct.unpack("<I", source.read(4))[0]
+            dims = struct.unpack(f"<{ndims}Q", source.read(8 * ndims))
+            tensor_type = struct.unpack("<I", source.read(4))[0]
+            offset = struct.unpack("<Q", source.read(8))[0]
+            tensors[name] = (dims, tensor_type, offset)
+
+        align = int(kv.get("general.alignment", 32))
+        cur = source.tell()
+        data_start = ((cur + align - 1) // align) * align
+
+        if dim % Q8_BLOCK_ELEMS or hidden_dim % Q8_BLOCK_ELEMS:
+            raise ValueError("Streaming GGUF conversion requires 32-aligned dim and hidden_dim")
+        if kv_dim % Q8_BLOCK_ELEMS:
+            raise ValueError("Streaming GGUF conversion requires 32-aligned kv_dim")
+
+        payload_crc = 0
+        payload_len = 0
+
+        with tempfile.TemporaryFile(mode="w+b") as payload:
+            for text, score in vocab:
+                if not math.isfinite(score):
+                    raise ValueError("Tokenizer scores must be finite")
+                raw = encode_token_bytes(text, gpt2_bpe)
+                if not raw or len(raw) > 256:
+                    raise ValueError(f"Tokenizer piece length must be 1..256 bytes: {text!r}")
+                payload.write(struct.pack("<fH", float(score), len(raw)))
+                payload.write(raw)
+
+            _stream_matrix_q8(source, payload, tensors, data_start, "token_embd.weight", (dim, len(tokens)))
+
+            for layer in range(n_layers):
+                prefix = f"blk.{layer}"
+                _stream_rms(source, payload, tensors, data_start, f"{prefix}.attn_norm.weight", dim)
+                _stream_matrix_q8(source, payload, tensors, data_start, f"{prefix}.attn_q.weight", (dim, dim))
+                _stream_matrix_q8(source, payload, tensors, data_start, f"{prefix}.attn_k.weight", (dim, kv_dim))
+                _stream_matrix_q8(source, payload, tensors, data_start, f"{prefix}.attn_v.weight", (dim, kv_dim))
+                if arch == "qwen2":
+                    _stream_f32_bias(source, payload, tensors, data_start, f"{prefix}.attn_q.bias", dim)
+                    _stream_f32_bias(source, payload, tensors, data_start, f"{prefix}.attn_k.bias", kv_dim)
+                    _stream_f32_bias(source, payload, tensors, data_start, f"{prefix}.attn_v.bias", kv_dim)
+                _stream_matrix_q8(source, payload, tensors, data_start, f"{prefix}.attn_output.weight", (dim, dim))
+                _stream_rms(source, payload, tensors, data_start, f"{prefix}.ffn_norm.weight", dim)
+                _stream_matrix_q8(source, payload, tensors, data_start, f"{prefix}.ffn_gate.weight", (dim, hidden_dim))
+                _stream_matrix_q8(source, payload, tensors, data_start, f"{prefix}.ffn_down.weight", (hidden_dim, dim))
+                _stream_matrix_q8(source, payload, tensors, data_start, f"{prefix}.ffn_up.weight", (dim, hidden_dim))
+
+            _stream_rms(source, payload, tensors, data_start, "output_norm.weight", dim)
+            tied_cls = "output.weight" not in tensors
+            if not tied_cls:
+                _stream_matrix_q8(source, payload, tensors, data_start, "output.weight", (dim, len(tokens)))
+
+            payload.seek(0, os.SEEK_END)
+            payload_len = payload.tell()
+            payload.seek(0)
+            crc_chunk = payload.read(1024 * 1024)
+            while crc_chunk:
+                payload_crc = zlib.crc32(crc_chunk, payload_crc)
+                crc_chunk = payload.read(1024 * 1024)
+            payload_crc &= 0xFFFFFFFF
+
+            has_qkv_biases = arch == "qwen2"
+            flags = FLAG_CRC32_INTEGRITY | (FLAG_TIED_CLS if tied_cls else 0)
+            if gpt2_bpe:
+                flags |= FLAG_GPT2_BPE
+            if no_bos:
+                flags |= FLAG_NO_BOS
+            if has_qkv_biases:
+                flags |= FLAG_QKV_BIASES
+
+            os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+            with open(output_path, "wb") as output:
+                output_header = struct.pack(
+                    "<4sIIIIIIIIIfIIQIIIfI",
+                    NXM_MAGIC,
+                    NXM_CHAT_VERSION,
+                    len(tokens),
+                    dim,
+                    hidden_dim,
+                    n_layers,
+                    n_heads,
+                    n_kv_heads,
+                    max_seq,
+                    QUANT_Q8_0,
+                    float(rope_theta),
+                    flags,
+                    payload_crc,
+                    payload_len,
+                    0,
+                    bos_id,
+                    eos_id,
+                    float(rms_epsilon),
+                    0,
+                )
+                if len(output_header) != NXM_CHAT_HEADER_SIZE:
+                    raise ValueError("NXM v2 header size mismatch")
+                output.write(output_header)
+                payload.seek(0)
+                shutil.copyfileobj(payload, output, length=1024 * 1024)
+
+    return verify_nxm_file(output_path)
+
+
 def convert_from_llama2c(bin_path: str, tok_json: str | None) -> bytes:
     if not tok_json:
         raise ValueError("llama2.c conversion requires the matching --tokenizer JSON; no fallback vocabulary is fabricated")
@@ -735,7 +1011,9 @@ def main() -> None:
             fmt = "llama2c"
 
     if fmt == "gguf":
-        nxm = convert_from_gguf(args.input)
+        info = convert_from_gguf_file(args.input, args.output)
+        print(f"Converted {args.input} (gguf) -> {args.output}: {info}")
+        return
     elif fmt == "json":
         nxm = convert_from_json(args.input)
     else:
