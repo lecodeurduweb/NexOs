@@ -1,0 +1,100 @@
+name: NexOS CI
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build and test (QEMU virt / RPi4 artifacts)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            qemu-system-arm \
+            python3
+          mkdir -p logs
+          {
+            rustc --version || true
+            cargo --version || true
+            aarch64-linux-gnu-gcc --version
+            aarch64-linux-gnu-objcopy --version
+            qemu-system-aarch64 --version
+            python3 --version
+          } 2>&1 | tee logs/dependencies.log
+
+      - name: Install Rust toolchain and target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-none
+          components: rust-src
+
+      - name: Record Rust toolchain
+        run: |
+          mkdir -p logs
+          { rustc --version --verbose; cargo --version; rustup target list --installed; } 2>&1 | tee logs/rust-toolchain.log
+
+      - name: Build all targets (QEMU virt and Raspberry Pi 4)
+        run: |
+          mkdir -p logs
+          set -o pipefail
+          ./build.sh all 2>&1 | tee logs/build-all.log
+
+      - name: Build Raspberry Pi 4 SD image
+        run: |
+          mkdir -p logs
+          set -o pipefail
+          ./build.sh sd 2>&1 | tee logs/build-sd.log
+
+      - name: QEMU virt end-to-end tests
+        run: |
+          mkdir -p logs
+          set -o pipefail
+          python3 scripts/mk_test_disk.py build/test_disk.img 2>&1 | tee logs/qemu-test-disk.log
+          python3 tests/run_all.py 2>&1 | tee logs/qemu-virt-tests.log
+
+      - name: Raspberry Pi 4 build and artifact validation (no physical board)
+        run: |
+          mkdir -p logs
+          set -o pipefail
+          {
+            ./build.sh rpi4
+            test -s build/rpi4/kernel8.img
+            test -s build/rpi4/nexos-rpi4.elf
+            test -s build/rpi4/config.txt
+            aarch64-linux-gnu-readelf -lW build/rpi4/nexos-rpi4.elf | tee logs/rpi4-readelf.log
+            ! grep -q RWE logs/rpi4-readelf.log
+            test -s build/rpi4/nexos-rpi4-sd.img
+            echo 'RPi4 kernel, config, SD image present; ELF has no RWE segment.'
+          } 2>&1 | tee logs/rpi4-artifacts.log
+
+      - name: Python gateway unit tests
+        run: |
+          mkdir -p logs
+          set -o pipefail
+          python3 -m unittest discover -s tests -p 'test_*.py' -v 2>&1 | tee logs/python-unit-tests.log
+
+      - name: Upload logs and build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexos-ci-${{ github.run_id }}
+          if-no-files-found: warn
+          path: |
+            logs/
+            build/
+            target/aarch64-unknown-none/release/nexos-kernel
