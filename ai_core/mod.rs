@@ -82,7 +82,11 @@ pub fn effective_budget_bytes(configured_ceiling: usize) -> usize {
     let total_ram = ps.total_frames.saturating_mul(phys::PAGE_SIZE);
     let phys_cap = total_ram.saturating_sub(MIN_SYSTEM_RESERVE_BYTES);
     let hs = heap::stats();
-    let heap_cap = HEAP_MAX_BYTES.saturating_sub(hs.used_bytes + 4 * 1024 * 1024);
+    // Models are allocated from the kernel global heap. The 5 GiB RPi ceiling
+    // describes physical-RAM policy, not usable model heap; never advertise more
+    // than the allocator can currently satisfy. Account for a replacement model
+    // while the previous one remains live (atomic reload guarantee).
+    let heap_cap = HEAP_MAX_BYTES.saturating_sub(hs.used_bytes.saturating_add(4 * 1024 * 1024));
     configured_ceiling.min(phys_cap).min(heap_cap)
 }
 
@@ -180,6 +184,9 @@ pub fn load_from_vfs(path: &str) -> Result<String, String> {
         let st = AI_STATE.lock();
         effective_budget_bytes(st.configured_ceiling_bytes)
     };
+    // Loading is transactional: construct and validate a complete replacement
+    // before swapping it into AI_STATE. The existing model remains available on
+    // all errors. Construction still allocates from the 64 MiB kernel heap.
     let mdl = NxmModel::from_bytes(&bytes, budget).map_err(|e| match e {
         FormatError::UnsupportedGguf(g) => format!(
             "Unsupported external GGUF v{} ({} tensors): convert to NexOS .nxm v1",

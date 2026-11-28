@@ -68,22 +68,43 @@ pub struct NxmModel {
 }
 
 fn read_bytes(data: &[u8], off: &mut usize, len: usize) -> Result<Vec<u8>, FormatError> {
-    let slice = data
-        .get(*off..*off + len)
-        .ok_or(FormatError::TruncatedData)?;
-    *off += len;
+    let end = off.checked_add(len).ok_or(FormatError::TruncatedData)?;
+    let slice = data.get(*off..end).ok_or(FormatError::TruncatedData)?;
+    *off = end;
     Ok(Vec::from(slice))
 }
 
+fn read_q8_matrix(
+    data: &[u8],
+    off: &mut usize,
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<u8>, FormatError> {
+    let bytes = NxmHeader::q8_matrix_bytes(rows, cols);
+    let matrix = read_bytes(data, off, bytes)?;
+    for block in matrix.chunks_exact(Q8_BLOCK_BYTES) {
+        let scale = f32::from_le_bytes(block[..4].try_into().unwrap());
+        if !scale.is_finite() || scale < 0.0 {
+            return Err(FormatError::InvalidHyperparams(
+                "Q8_0 scale must be finite and non-negative",
+            ));
+        }
+    }
+    Ok(matrix)
+}
+
 fn read_f32_vec(data: &[u8], off: &mut usize, count: usize) -> Result<Vec<f32>, FormatError> {
-    let bytes = count * 4;
-    let slice = data
-        .get(*off..*off + bytes)
-        .ok_or(FormatError::TruncatedData)?;
-    *off += bytes;
+    let bytes = count.checked_mul(4).ok_or(FormatError::TruncatedData)?;
+    let end = off.checked_add(bytes).ok_or(FormatError::TruncatedData)?;
+    let slice = data.get(*off..end).ok_or(FormatError::TruncatedData)?;
+    *off = end;
     let mut out = Vec::with_capacity(count);
     for ch in slice.chunks_exact(4) {
-        out.push(f32::from_le_bytes(ch.try_into().unwrap()));
+        let value = f32::from_le_bytes(ch.try_into().unwrap());
+        if !value.is_finite() {
+            return Err(FormatError::InvalidHyperparams("RMSNorm weights must be finite"));
+        }
+        out.push(value);
     }
     Ok(out)
 }
@@ -109,20 +130,20 @@ impl NxmModel {
         let head_dim = hdr.head_dim();
         let tied_cls = (hdr.flags & FLAG_TIED_CLS) != 0;
 
-        let tok_emb = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(hdr.vocab_size, dim))?;
+        let tok_emb = read_q8_matrix(data, &mut off, hdr.vocab_size, dim)?;
 
         let mut layers = Vec::with_capacity(hdr.n_layers);
         let mut kv_cache = Vec::with_capacity(hdr.n_layers);
         for _ in 0..hdr.n_layers {
             let rms_att = read_f32_vec(data, &mut off, dim)?;
-            let wq = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(dim, dim))?;
-            let wk = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(kv_dim, dim))?;
-            let wv = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(kv_dim, dim))?;
-            let wo = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(dim, dim))?;
+            let wq = read_q8_matrix(data, &mut off, dim, dim)?;
+            let wk = read_q8_matrix(data, &mut off, kv_dim, dim)?;
+            let wv = read_q8_matrix(data, &mut off, kv_dim, dim)?;
+            let wo = read_q8_matrix(data, &mut off, dim, dim)?;
             let rms_ffn = read_f32_vec(data, &mut off, dim)?;
-            let w1 = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(hidden, dim))?;
-            let w2 = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(dim, hidden))?;
-            let w3 = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(hidden, dim))?;
+            let w1 = read_q8_matrix(data, &mut off, hidden, dim)?;
+            let w2 = read_q8_matrix(data, &mut off, dim, hidden)?;
+            let w3 = read_q8_matrix(data, &mut off, hidden, dim)?;
             layers.push(LayerWeights {
                 rms_att,
                 wq,
@@ -144,12 +165,11 @@ impl NxmModel {
         let w_cls = if tied_cls {
             None
         } else {
-            Some(read_bytes(
-                data,
-                &mut off,
-                NxmHeader::q8_matrix_bytes(hdr.vocab_size, dim),
-            )?)
+            Some(read_q8_matrix(data, &mut off, hdr.vocab_size, dim)?)
         };
+        if off != data.len() {
+            return Err(FormatError::InvalidHyperparams("model payload structure length mismatch"));
+        }
 
         // Precompute RoPE cos/sin table [max_seq, head_dim / 2]
         let half_hd = head_dim / 2;

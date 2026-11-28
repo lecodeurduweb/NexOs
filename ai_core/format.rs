@@ -116,6 +116,9 @@ impl NxmHeader {
         if quant_type != QUANT_Q8_0 {
             return Err(FormatError::UnsupportedQuant(quant_type));
         }
+        if (flags & !(FLAG_TIED_CLS | FLAG_CRC32_INTEGRITY)) != 0 {
+            return Err(FormatError::InvalidHyperparams("unknown header flags"));
+        }
         if vocab_size < 4 || vocab_size > 65536 {
             return Err(FormatError::InvalidHyperparams("vocab_size out of range"));
         }
@@ -146,14 +149,14 @@ impl NxmHeader {
             return Err(FormatError::InvalidHyperparams("max_seq out of range"));
         }
 
+        let actual_payload = &data[NXM_HEADER_SIZE..];
+        if (actual_payload.len() as u64) != payload_len {
+            return Err(FormatError::InvalidHyperparams("payload length mismatch"));
+        }
+        if !rope_theta.is_finite() || rope_theta <= 0.0 {
+            return Err(FormatError::InvalidHyperparams("rope_theta must be finite and positive"));
+        }
         if (flags & FLAG_CRC32_INTEGRITY) != 0 {
-            let actual_payload = &data[NXM_HEADER_SIZE..];
-            if (actual_payload.len() as u64) < payload_len {
-                return Err(FormatError::TruncatedData);
-            }
-            if (actual_payload.len() as u64) != payload_len {
-                return Err(FormatError::InvalidHyperparams("payload length mismatch"));
-            }
             let actual_crc = crate::security::sha256::crc32(actual_payload);
             if actual_crc != payload_crc32 {
                 return Err(FormatError::IntegrityMismatch {
@@ -173,7 +176,7 @@ impl NxmHeader {
             n_kv_heads,
             max_seq,
             quant_type,
-            rope_theta: if rope_theta > 0.0 { rope_theta } else { 10000.0 },
+            rope_theta,
             flags,
             payload_crc32,
             payload_len,
@@ -198,21 +201,31 @@ impl NxmHeader {
     pub fn estimated_runtime_bytes(&self) -> usize {
         let kv_dim = self.kv_dim();
         let tied = (self.flags & FLAG_TIED_CLS) != 0;
-        let per_layer_q8 = Self::q8_matrix_bytes(self.dim, self.dim) // wq
-            + Self::q8_matrix_bytes(kv_dim, self.dim) * 2 // wk, wv
-            + Self::q8_matrix_bytes(self.dim, self.dim) // wo
-            + Self::q8_matrix_bytes(self.hidden_dim, self.dim) * 2 // w1, w3
-            + Self::q8_matrix_bytes(self.dim, self.hidden_dim); // w2
-        let per_layer_f32 = self.dim * 4 * 2; // rms_att + rms_ffn
-        let emb_bytes = Self::q8_matrix_bytes(self.vocab_size, self.dim);
+        let q8 = |rows: usize, cols: usize| {
+            rows.saturating_mul(cols / Q8_BLOCK_ELEMS)
+                .saturating_mul(Q8_BLOCK_BYTES)
+        };
+        let per_layer_q8 = q8(self.dim, self.dim)
+            .saturating_add(q8(kv_dim, self.dim).saturating_mul(2))
+            .saturating_add(q8(self.dim, self.dim))
+            .saturating_add(q8(self.hidden_dim, self.dim).saturating_mul(2))
+            .saturating_add(q8(self.dim, self.hidden_dim));
+        let per_layer_f32 = self.dim.saturating_mul(8);
+        let emb_bytes = q8(self.vocab_size, self.dim);
         let cls_bytes = if tied { 0 } else { emb_bytes };
-        let kv_cache_bytes = self.n_layers * 2 * self.max_seq * kv_dim * 4;
-        let rope_bytes = self.max_seq * (self.head_dim() / 2) * 8;
-        emb_bytes
-            + cls_bytes
-            + self.n_layers * (per_layer_q8 + per_layer_f32)
-            + self.dim * 4
-            + kv_cache_bytes
-            + rope_bytes
+        let kv_cache_bytes = self.n_layers.saturating_mul(2)
+            .saturating_mul(self.max_seq).saturating_mul(kv_dim).saturating_mul(4);
+        let rope_bytes = self.max_seq.saturating_mul(self.head_dim() / 2).saturating_mul(8);
+        let scratch_f32 = self.dim.saturating_mul(6)
+            .saturating_add(self.hidden_dim.saturating_mul(2))
+            .saturating_add(self.vocab_size)
+            .saturating_add(self.n_heads.saturating_mul(self.max_seq))
+            .saturating_mul(4);
+        let tokenizer_overhead = self.vocab_size.saturating_mul(64);
+        emb_bytes.saturating_add(cls_bytes)
+            .saturating_add(self.n_layers.saturating_mul(per_layer_q8.saturating_add(per_layer_f32)))
+            .saturating_add(self.dim.saturating_mul(4))
+            .saturating_add(kv_cache_bytes).saturating_add(rope_bytes)
+            .saturating_add(scratch_f32).saturating_add(tokenizer_overhead)
     }
 }

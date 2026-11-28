@@ -20,13 +20,21 @@
 3. **Tokenizer (`ai_core/tokenizer.rs`)** : table de vocabulaire UTF-8 intégrée dans `.nxm`, encodage greedy longest-match avec fallback octet.
 4. **Blocs Transformer (`forward_token`)** :
    - Déquantification de plongement (`tok_emb`).
-   - Par couche : `RMSNorm` (`fsqrt` matériel AArch64), projections `Wq/Wk/Wv` via NEON Q8_0 GEMV, encodage positionnel rotatif (**RoPE** précalculé), cache **KV** par couche, attention causale GQA/MHA (`dot_f32` + `softmax`), projection `Wo` + résiduel, puis FFN **SwiGLU** (`w2(silu(w1(norm(x))) * w3(norm(x)))`).
+   - Par couche : `RMSNorm` (`fsqrt` matériel AArch64), projections `Wq/Wk/Wv` via NEON Q8_0 GEMV, encodage positionnel rotatif (**RoPE**) précalculé, cache **KV** par couche, attention causale GQA/MHA (`dot_f32` + `softmax`), projection `Wo` + résiduel, puis FFN **SwiGLU** (`w2(silu(w1(norm(x))) * w3(norm(x)))`).
    - Projection classificateur finale (`w_cls` ou poids liés) + échantillonnage glouton / Top-K température + indicateur `ABORT_FLAG`.
 
 ## 3. Gouvernance Mémoire & Supervision (`ai_core/mod.rs`)
 
-- **Plafond configurable** : **`DEFAULT_CONFIG_CEILING_BYTES = 5 GiB`** sur Raspberry Pi 4 (8 Go RAM), dynamiquement borné par `effective_budget_bytes()` selon la RAM physique disponible (`phys::stats()` moins `MIN_SYSTEM_RESERVE_BYTES = 128 MiB`) et le plafond du tas noyau (`HEAP_MAX_BYTES = 64 MiB`).
-- **Zéro swap sur carte SD** : vérification stricte `required_bytes <= active_budget_bytes` avant toute allocation de tenseurs.
+- **Plafond de politique** : `DEFAULT_CONFIG_CEILING_BYTES = 5 GiB` est une limite théorique/visée pour une cible avec RAM dédiée, pas une capacité exécutable sur le noyau courant.
+- **Limite effective actuelle** : tous les poids, tokenizer, cache KV et scratch sont des `Vec`/`String` Rust alloués dans le tas global noyau, plafonné à **64 Mio** (`memory/heap.rs`). `effective_budget_bytes()` doit donc borner la charge par ce tas et la mémoire physique disponible; 5 Gio ne sont pas accessibles tant que les modèles ne sont pas mappés/chargés hors heap.
+- Le rechargement valide et construit le nouveau modèle avant remplacement de l'ancien; l'allocation simultanée peut donc nécessiter l'espace pour les deux. Le budget est une estimation, pas un mécanisme d'allocation recoverable; OOM global reste un risque.
+- **Zéro swap sur carte SD** : vérification `required_bytes <= active_budget_bytes` avant construction.
+
+## 5. Compatibilité des modèles et limites
+
+Le runtime n'est pas un moteur GGUF général. Le convertisseur accepte seulement GGUF v2/v3 déclarant `general.architecture=llama`, les noms/tailles canoniques de tenseurs LLaMA décrits dans le convertisseur, et les types de tenseur F32, F16 ou Q8_0. Il les déquantifie/requantifie en Q8_0 NXM. Les architectures non LLaMA, noms/dimensions différents, tokenizer utilisant les marqueurs SentencePiece/byte-level ou identifiants BOS/EOS différents sont rejetés plutôt que traités incorrectement.
+
+NXM ne sérialise que le layout Transformer causal LLaMA/RMSNorm + RoPE standard + GQA/MHA + SwiGLU, sans biais ni variantes d'attention/RoPE. Les paramètres RoPE étendus, attention biaisée, architectures MoE, poids non canoniques et autres agencements ne sont pas supportés. Le F16 est uniquement une entrée convertisseur, pas un format d'exécution. La vérification numérique d'une vraie sortie de modèle entraîné par rapport à une référence n'est pas encore couverte par le test synthétique historique.
 - **Démon supervisé** : enregistré sous le nom `ai-core` dans `kernel/services.rs` (priorité `135`, politique `RestartPolicy::Always`).
 
 ## 4. Mesures Vérifiées (QEMU `virt`, Cortex-A72)

@@ -49,3 +49,11 @@ Tous les appels nécessitent une authentification valide (`Basic` ou `Bearer <to
   curl -k -X POST -H "Authorization: Bearer $TOKEN" https://127.0.0.1:18443/api/v1/ai/unload
   curl -k -X POST -H "Authorization: Bearer $TOKEN" "https://127.0.0.1:18443/api/v1/ai/load?path=/disk/MODEL.NXM"
   ```
+
+## Compatibilité, mémoire et statut des tests
+
+Le runtime .nxm exécute le layout causal LLaMA standard (RMSNorm, RoPE standard, MHA/GQA, SwiGLU) avec poids Q8_0. L'import GGUF v2/v3 est strictement limité à `general.architecture=llama`, aux noms/dimensions canoniques de tenseurs, et aux entrées F32/F16/Q8_0; les architectures, marqueurs de tokenizer ou spécial-token IDs non compatibles sont rejetés. F16 n'est pas pris en charge à l'exécution. Les variantes RoPE, biais et autres architectures restent non supportées.
+
+Attention: les 5 Gio de `DEFAULT_CONFIG_CEILING_BYTES` sont un plafond de politique, **pas une capacité d'inférence effective**. Le modèle est alloué dans le heap noyau global de **64 Mio**; tokenizer, scratch, cache KV et heap déjà consommé réduisent davantage la limite. La construction transactionnelle d'un nouveau modèle peut temporairement garder l'ancien en mémoire. Voir `docs/BUDGETS.md`.
+
+Le modèle `mk_test_model.py` est synthétique et sert seulement aux tests de plomberie; il ne démontre pas la conversion/inférence correcte d'un modèle appris réel. Aucun modèle réellement entraîné avec sorties de référence n'est inclus dans les tests actuels.

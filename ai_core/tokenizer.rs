@@ -37,6 +37,9 @@ impl NxmTokenizer {
                 .try_into()
                 .map_err(|_| FormatError::TruncatedData)?;
             let score = f32::from_le_bytes(score_b);
+            if !score.is_finite() {
+                return Err(FormatError::InvalidHyperparams("tokenizer score must be finite"));
+            }
             *off += 4;
 
             let len_b: [u8; 2] = data
@@ -54,6 +57,15 @@ impl NxmTokenizer {
 
             if raw.len() == 1 && id >= 3 {
                 byte_tokens[raw[0] as usize] = Some(id);
+            }
+            if id == TOKEN_PAD && raw != b"<pad>" {
+                return Err(FormatError::InvalidHyperparams("token id 0 must be <pad>"));
+            }
+            if id == TOKEN_BOS && raw != b"<bos>" {
+                return Err(FormatError::InvalidHyperparams("token id 1 must be <bos>"));
+            }
+            if id == TOKEN_EOS && raw != b"<eos>" {
+                return Err(FormatError::InvalidHyperparams("token id 2 must be <eos>"));
             }
             let text = String::from_utf8_lossy(raw).into_owned();
             vocab.push(VocabEntry {
