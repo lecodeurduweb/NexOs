@@ -57,6 +57,21 @@ def quantize_f32_to_nxm_q8_0(values: list[float], rows: int, cols: int) -> bytes
     return bytes(out)
 
 
+def pad_matrix(
+    values: list[float], rows: int, cols: int, padded_rows: int, padded_cols: int
+) -> list[float]:
+    if len(values) != rows * cols:
+        raise ValueError(f"Matrix size mismatch: got {len(values)}, expected {rows}x{cols}")
+    if padded_rows < rows or padded_cols < cols:
+        raise ValueError("Padded matrix dimensions cannot be smaller than source dimensions")
+    padded = [0.0] * (padded_rows * padded_cols)
+    for row in range(rows):
+        source = row * cols
+        target = row * padded_cols
+        padded[target : target + cols] = values[source : source + cols]
+    return padded
+
+
 def pack_nxm_v1(
     vocab: list[tuple[str, float]],
     dim: int,
@@ -72,12 +87,16 @@ def pack_nxm_v1(
     w_cls: list[float] | None,
 ) -> bytes:
     vocab_size = len(vocab)
+    source_hidden_dim = hidden_dim
     if not 4 <= vocab_size <= 65536:
         raise ValueError("vocab_size must be between 4 and 65536")
     if not 0 < dim <= 8192 or dim % Q8_BLOCK_ELEMS:
         raise ValueError("dim must be a positive multiple of 32 no larger than 8192")
-    if not 0 < hidden_dim <= 32768 or hidden_dim % Q8_BLOCK_ELEMS:
-        raise ValueError("hidden_dim must be a positive multiple of 32 no larger than 32768")
+    if not 0 < source_hidden_dim <= 32768:
+        raise ValueError("hidden_dim must be positive and no larger than 32768")
+    hidden_dim = ((source_hidden_dim + Q8_BLOCK_ELEMS - 1) // Q8_BLOCK_ELEMS) * Q8_BLOCK_ELEMS
+    if hidden_dim > 32768:
+        raise ValueError("padded hidden_dim must not exceed 32768")
     if not 0 < n_heads <= dim or dim % n_heads:
         raise ValueError("dim must divide evenly by n_heads")
     if not 0 < n_kv_heads <= n_heads or n_heads % n_kv_heads:
@@ -108,6 +127,12 @@ def pack_nxm_v1(
     for lw in layers:
         if len(lw["rms_att"]) != dim or len(lw["rms_ffn"]) != dim:
             raise ValueError("RMSNorm weight length mismatch")
+        if (
+            len(lw["w1"]) != source_hidden_dim * dim
+            or len(lw["w2"]) != dim * source_hidden_dim
+            or len(lw["w3"]) != source_hidden_dim * dim
+        ):
+            raise ValueError("FFN matrix dimensions do not match hidden_dim")
         if not all(math.isfinite(x) for x in lw["rms_att"] + lw["rms_ffn"]):
             raise ValueError("RMSNorm weights must be finite")
         payload.extend(struct.pack(f"<{dim}f", *lw["rms_att"]))
@@ -116,9 +141,27 @@ def pack_nxm_v1(
         payload.extend(quantize_f32_to_nxm_q8_0(lw["wv"], kv_dim, dim))
         payload.extend(quantize_f32_to_nxm_q8_0(lw["wo"], dim, dim))
         payload.extend(struct.pack(f"<{dim}f", *lw["rms_ffn"]))
-        payload.extend(quantize_f32_to_nxm_q8_0(lw["w1"], hidden_dim, dim))
-        payload.extend(quantize_f32_to_nxm_q8_0(lw["w2"], dim, hidden_dim))
-        payload.extend(quantize_f32_to_nxm_q8_0(lw["w3"], hidden_dim, dim))
+        payload.extend(
+            quantize_f32_to_nxm_q8_0(
+                pad_matrix(lw["w1"], source_hidden_dim, dim, hidden_dim, dim),
+                hidden_dim,
+                dim,
+            )
+        )
+        payload.extend(
+            quantize_f32_to_nxm_q8_0(
+                pad_matrix(lw["w2"], dim, source_hidden_dim, dim, hidden_dim),
+                dim,
+                hidden_dim,
+            )
+        )
+        payload.extend(
+            quantize_f32_to_nxm_q8_0(
+                pad_matrix(lw["w3"], source_hidden_dim, dim, hidden_dim, dim),
+                hidden_dim,
+                dim,
+            )
+        )
 
     if len(rms_final) != dim:
         raise ValueError("rms_final length mismatch")

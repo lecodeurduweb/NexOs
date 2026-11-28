@@ -95,8 +95,12 @@ def wait_for_markers(fd, markers, timeout=45.0):
 
 
 def main():
-    # Start from a clean unprovisioned FAT32 disk image
-    subprocess.run(["python3", "scripts/mk_test_disk.py"], check=True)
+    real_model_test = os.environ.get("NEXOS_REAL_MODEL_TEST") == "1"
+    if not real_model_test:
+        subprocess.run(["python3", "scripts/mk_test_disk.py"], check=True)
+    else:
+        assert os.path.isfile("build/test_disk.img"), "Expected the pretrained-model FAT32 disk"
+        print("[REAL MODEL] using externally verified pretrained model disk")
 
     master, slave = pty.openpty()
     proc = subprocess.Popen(["./run.sh"], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
@@ -303,6 +307,8 @@ def main():
         assert code == 200
         ai_st = json.loads(body)
         assert ai_st["initialized"] is True and ai_st["neon_verified"] is True and ai_st["model_loaded"] is True
+        if real_model_test:
+            print("[REAL MODEL STATUS] " + json.dumps(ai_st, sort_keys=True))
 
         code, body = https_req(f"{sbase}/api/v1/ai/agents", headers=bearer)
         assert code == 200
@@ -318,16 +324,34 @@ def main():
         diagnosis = json.loads(body)
         assert diagnosis["agent"] == "memory" and "pa_bits" in diagnosis["observation"]
 
+        chat_prompt = "Once upon a time" if real_model_test else "nexos status"
         code, body = https_req(
             f"{sbase}/api/v1/ai/chat",
             method="POST",
             headers=bearer,
-            data=json.dumps({"prompt": "nexos status", "max_tokens": 1}).encode(),
+            data=json.dumps(
+                {"prompt": chat_prompt, "max_tokens": 24 if real_model_test else 1}
+            ).encode(),
         )
         assert code == 200
         chat = json.loads(body)
         assert chat["mode"] == "model_inference"
-        assert chat["generated_tokens"] == 1 and chat["output"].startswith(" arm64")
+        if real_model_test:
+            assert chat["generated_tokens"] >= 2 and chat["output"].strip()
+            assert "arm64 neon q8 inference engine active" not in chat["output"].lower()
+            print(
+                "[REAL MODEL GENERATION] "
+                + json.dumps(
+                    {
+                        "generated_tokens": chat["generated_tokens"],
+                        "output": chat["output"],
+                        "elapsed_ms": chat.get("elapsed_ms"),
+                    },
+                    ensure_ascii=True,
+                )
+            )
+        else:
+            assert chat["generated_tokens"] == 1 and chat["output"].startswith(" arm64")
         conversation_id = chat["conversation_id"]
 
         code, body = https_req(
@@ -342,6 +366,8 @@ def main():
         followup = json.loads(body)
         assert followup["conversation_id"] == conversation_id
         assert followup["mode"] == "model_inference" and followup["generated_tokens"] > 0
+        if real_model_test:
+            assert followup["output"].strip()
 
         code, body = https_req(
             f"{sbase}/api/v1/ai/chat",
