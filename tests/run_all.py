@@ -127,7 +127,7 @@ assert "SMP 4-core concurrency verified" in txt
 assert "IPC channel self-test OK" in txt
 assert "BlockCache verified" in txt
 assert "[mock] BCM2711 EMMC2 MMIO self-test OK" in txt
-assert "[mock] BCM2711 GENET v5 MMIO ring & MAC self-test OK" in txt
+assert "[mock] BCM2711 GENET v5 MMIO ring & MAC self-test OK" in txt, f"Missing GENET self-test marker. QEMU UART output:\\n{txt[-8000:]}"
 assert "IPv6 link-local & ICMPv6 self-test OK" in txt
 assert "TLS 1.3 crypto self-test OK" in txt
 assert "[EL0-probe] Syscall EFAULT & W^X checks OK." in txt
