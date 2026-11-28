@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-and-test:
-    name: Build and test (QEMU virt / Network / RPi4 artifacts)
+    name: Build and test (QEMU virt / RPi4 artifacts)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -61,38 +61,38 @@ jobs:
           set -o pipefail
           ./build.sh sd 2>&1 | tee logs/build-sd.log
 
-      - name: Security & ELF W^X checks
+      - name: Security W^X ELF segment verification
         run: |
           mkdir -p logs
           set -o pipefail
           {
             aarch64-linux-gnu-readelf -lW build/userspace/init.elf
-            ! aarch64-linux-gnu-readelf -lW build/userspace/init.elf | grep -q RWE
             aarch64-linux-gnu-readelf -lW build/qemu_virt/nexos-qemu.elf
-            ! aarch64-linux-gnu-readelf -lW build/qemu_virt/nexos-qemu.elf | grep -q RWE
             aarch64-linux-gnu-readelf -lW build/rpi4/nexos-rpi4.elf
+            ! aarch64-linux-gnu-readelf -lW build/userspace/init.elf | grep -q RWE
+            ! aarch64-linux-gnu-readelf -lW build/qemu_virt/nexos-qemu.elf | grep -q RWE
             ! aarch64-linux-gnu-readelf -lW build/rpi4/nexos-rpi4.elf | grep -q RWE
-            echo "PASS: No RWE segments in init.elf, nexos-qemu.elf, nexos-rpi4.elf"
-          } 2>&1 | tee logs/security-elf-wx.log
+            echo "W^X PASS: 0 RWE segments in init.elf, nexos-qemu.elf, nexos-rpi4.elf"
+          } 2>&1 | tee logs/security-wx.log
 
-      - name: QEMU virt end-to-end tests (Core + Web + Network TAP)
+      - name: QEMU virt end-to-end tests
         run: |
           mkdir -p logs
           set -o pipefail
           python3 scripts/mk_test_disk.py build/test_disk.img 2>&1 | tee logs/qemu-test-disk.log
           python3 tests/run_all.py 2>&1 | tee logs/qemu-virt-tests.log
 
-      - name: Raspberry Pi 4 artifact and SD layout validation (no physical board)
+      - name: Raspberry Pi 4 build and SD image verification (no physical board)
         run: |
           mkdir -p logs
           set -o pipefail
           {
+            ./build.sh rpi4
             test -s build/rpi4/kernel8.img
             test -s build/rpi4/nexos-rpi4.elf
             test -s build/rpi4/config.txt
-            test -s build/rpi4/nexos-rpi4-sd.img
-            echo 'PASS: RPi4 kernel, config, SD image present.'
-            echo 'NOT TESTED: Physical Raspberry Pi 4 boot (no hardware on CI runner).'
+            python3 scripts/verify_rpi4_sd.py build/rpi4/nexos-rpi4-sd.img build/rpi4/kernel8.img
+            echo "RPi4 artifacts & SD image: PASS (Physical board boot: NOT TESTED)"
           } 2>&1 | tee logs/rpi4-artifacts.log
 
       - name: Python gateway unit tests
@@ -100,21 +100,6 @@ jobs:
           mkdir -p logs
           set -o pipefail
           python3 -m unittest discover -s tests -p 'test_*.py' -v 2>&1 | tee logs/python-unit-tests.log
-
-      - name: Generate CI status summary
-        if: always()
-        run: |
-          {
-            echo "### NexOS CI Summary"
-            echo "- Build (QEMU virt + RPi4 + SD): see logs/build-all.log and logs/build-sd.log"
-            echo "- Security ELF W^X: see logs/security-elf-wx.log"
-            echo "- QEMU virt & Network tests: see logs/qemu-virt-tests.log"
-            if grep -q "\[SKIP\]" logs/qemu-virt-tests.log 2>/dev/null; then
-              echo "  - Stage 11 TAP Network: SKIP (TAP interface unavailable)"
-            fi
-            echo "- Physical Raspberry Pi 4 hardware boot: NOT TESTED (no physical board)"
-            echo "- USB (xHCI / VL805): NOT TESTED / NOT IMPLEMENTED"
-          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload logs and build artifacts
         if: always()
