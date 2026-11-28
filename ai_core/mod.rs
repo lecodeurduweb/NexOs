@@ -84,7 +84,9 @@ pub fn effective_budget_bytes(configured_ceiling: usize) -> usize {
         .saturating_mul(phys::PAGE_SIZE)
         .saturating_sub(MIN_SYSTEM_RESERVE_BYTES);
     let hs = heap::stats();
-    let heap_cap = hs.free_bytes.saturating_sub(AI_HEAP_RESERVE_BYTES);
+    let heap_cap = heap::MAX_HEAP_BYTES
+        .saturating_sub(hs.used_bytes)
+        .saturating_sub(AI_HEAP_RESERVE_BYTES);
     configured_ceiling.min(phys_cap).min(heap_cap)
 }
 
