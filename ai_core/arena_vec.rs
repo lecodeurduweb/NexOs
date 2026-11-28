@@ -25,11 +25,6 @@ impl<T: Copy> ArenaVec<T> {
         })
     }
 
-    pub fn from_slice(values: &[T]) -> Result<Self, AiArenaError> {
-        let mut result = Self::zeroed(values.len())?;
-        result.copy_from_slice(values);
-        Ok(result)
-    }
 }
 
 impl<T: Copy> Deref for ArenaVec<T> {

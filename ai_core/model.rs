@@ -8,10 +8,34 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch::timer;
 
-use super::format::{FormatError, NxmHeader, FLAG_TIED_CLS, Q8_BLOCK_BYTES, Q8_BLOCK_ELEMS};
+use super::format::{
+    FormatError, NxmHeader, FLAG_CRC32_INTEGRITY, FLAG_TIED_CLS, Q8_BLOCK_BYTES,
+    Q8_BLOCK_ELEMS,
+};
 use super::arena_vec::ArenaVec;
 use super::tensor::{dequant_row_q8_0, dot_f32, gemv_q8_0, powf, rmsnorm, siluf, sin_cos_f32, softmax};
 use super::tokenizer::{NxmTokenizer, TOKEN_EOS};
+use crate::filesystem::vfs::VfsFileReader;
+
+struct NxmPayloadReader<'a> {
+    reader: &'a mut dyn VfsFileReader,
+    crc32: u32,
+    bytes_read: usize,
+}
+
+impl NxmPayloadReader<'_> {
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), FormatError> {
+        self.reader
+            .read_exact(out)
+            .map_err(FormatError::ReadFailed)?;
+        self.crc32 = crate::security::sha256::crc32_update(self.crc32, out);
+        self.bytes_read = self
+            .bytes_read
+            .checked_add(out.len())
+            .ok_or(FormatError::TruncatedData)?;
+        Ok(())
+    }
+}
 
 pub static ABORT_FLAG: AtomicBool = AtomicBool::new(false);
 
@@ -67,50 +91,54 @@ pub struct NxmModel {
     rng_state: u64,
 }
 
-fn read_bytes(data: &[u8], off: &mut usize, len: usize) -> Result<ArenaVec<u8>, FormatError> {
-    let end = off.checked_add(len).ok_or(FormatError::TruncatedData)?;
-    let slice = data.get(*off..end).ok_or(FormatError::TruncatedData)?;
-    let result = ArenaVec::from_slice(slice).map_err(FormatError::ArenaAllocation)?;
-    *off = end;
+fn read_bytes(
+    reader: &mut NxmPayloadReader<'_>,
+    len: usize,
+) -> Result<ArenaVec<u8>, FormatError> {
+    let mut result = ArenaVec::zeroed(len).map_err(FormatError::ArenaAllocation)?;
+    reader.read_exact(&mut result)?;
     Ok(result)
 }
 
-fn read_f32_vec(data: &[u8], off: &mut usize, count: usize) -> Result<ArenaVec<f32>, FormatError> {
-    let bytes = count.checked_mul(4).ok_or(FormatError::TruncatedData)?;
-    let end = off.checked_add(bytes).ok_or(FormatError::TruncatedData)?;
-    let slice = data.get(*off..end).ok_or(FormatError::TruncatedData)?;
+fn read_f32_vec(
+    reader: &mut NxmPayloadReader<'_>,
+    count: usize,
+) -> Result<ArenaVec<f32>, FormatError> {
     let mut out = ArenaVec::zeroed(count).map_err(FormatError::ArenaAllocation)?;
-    for (dst, ch) in out.iter_mut().zip(slice.chunks_exact(4)) {
-        *dst = f32::from_le_bytes(ch.try_into().unwrap());
+    let mut input = [0u8; 1024];
+    let mut offset = 0usize;
+    while offset < count {
+        let elems = (count - offset).min(input.len() / 4);
+        let bytes = &mut input[..elems * 4];
+        reader.read_exact(bytes)?;
+        for (dst, chunk) in out[offset..offset + elems]
+            .iter_mut()
+            .zip(bytes.chunks_exact(4))
+        {
+            *dst = f32::from_le_bytes(chunk.try_into().unwrap());
+        }
+        offset += elems;
     }
-    *off = end;
     Ok(out)
 }
 
 impl NxmModel {
     #[inline(never)]
-    pub fn from_bytes(
-        data: &[u8],
+    pub fn from_reader(
+        reader: &mut dyn VfsFileReader,
         budget_bytes: usize,
         heap_budget_bytes: usize,
     ) -> Result<Box<Self>, FormatError> {
-        let hdr = NxmHeader::parse(data)?;
-        let mut vocab_end = 64usize;
-        let tokenizer_bytes =
-            NxmTokenizer::estimated_heap_bytes(data, &mut vocab_end, hdr.vocab_size)?;
-        if tokenizer_bytes > heap_budget_bytes {
-            return Err(FormatError::HeapBudgetExceeded {
-                required_bytes: tokenizer_bytes,
-                budget_bytes: heap_budget_bytes,
-            });
+        let file_size = reader.len();
+        if file_size < super::format::NXM_HEADER_SIZE {
+            return Err(FormatError::TooSmall);
         }
+        let mut header_bytes = [0u8; super::format::NXM_HEADER_SIZE];
+        reader
+            .read_exact(&mut header_bytes)
+            .map_err(FormatError::ReadFailed)?;
+        let hdr = NxmHeader::parse_header(&header_bytes, file_size)?;
         let runtime_bytes = hdr.estimated_runtime_bytes();
-        let req = runtime_bytes
-            .checked_add(tokenizer_bytes)
-            .ok_or(FormatError::BudgetExceeded {
-                required_bytes: usize::MAX,
-                budget_bytes,
-            })?;
         if runtime_bytes > budget_bytes {
             return Err(FormatError::BudgetExceeded {
                 required_bytes: runtime_bytes,
@@ -118,11 +146,22 @@ impl NxmModel {
             });
         }
 
-        let mut off = 64usize;
-        let tokenizer = NxmTokenizer::parse(data, &mut off, hdr.vocab_size)?;
-        if off != vocab_end {
-            return Err(FormatError::TruncatedData);
-        }
+        let mut payload = NxmPayloadReader {
+            reader,
+            crc32: 0,
+            bytes_read: 0,
+        };
+        let (tokenizer, tokenizer_bytes) = NxmTokenizer::parse_stream(
+            hdr.vocab_size,
+            heap_budget_bytes,
+            &mut |out| payload.read_exact(out),
+        )?;
+        let req = runtime_bytes
+            .checked_add(tokenizer_bytes)
+            .ok_or(FormatError::BudgetExceeded {
+                required_bytes: usize::MAX,
+                budget_bytes,
+            })?;
 
         let dim = hdr.dim;
         let kv_dim = hdr.kv_dim();
@@ -130,20 +169,29 @@ impl NxmModel {
         let head_dim = hdr.head_dim();
         let tied_cls = (hdr.flags & FLAG_TIED_CLS) != 0;
 
-        let tok_emb = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(hdr.vocab_size, dim))?;
+        let tok_emb = read_bytes(
+            &mut payload,
+            NxmHeader::q8_matrix_bytes(hdr.vocab_size, dim),
+        )?;
 
-        let mut layers = Vec::with_capacity(hdr.n_layers);
-        let mut kv_cache = Vec::with_capacity(hdr.n_layers);
+        let mut layers = Vec::new();
+        layers
+            .try_reserve_exact(hdr.n_layers)
+            .map_err(|_| FormatError::HeapAllocation)?;
+        let mut kv_cache = Vec::new();
+        kv_cache
+            .try_reserve_exact(hdr.n_layers)
+            .map_err(|_| FormatError::HeapAllocation)?;
         for _ in 0..hdr.n_layers {
-            let rms_att = read_f32_vec(data, &mut off, dim)?;
-            let wq = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(dim, dim))?;
-            let wk = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(kv_dim, dim))?;
-            let wv = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(kv_dim, dim))?;
-            let wo = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(dim, dim))?;
-            let rms_ffn = read_f32_vec(data, &mut off, dim)?;
-            let w1 = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(hidden, dim))?;
-            let w2 = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(dim, hidden))?;
-            let w3 = read_bytes(data, &mut off, NxmHeader::q8_matrix_bytes(hidden, dim))?;
+            let rms_att = read_f32_vec(&mut payload, dim)?;
+            let wq = read_bytes(&mut payload, NxmHeader::q8_matrix_bytes(dim, dim))?;
+            let wk = read_bytes(&mut payload, NxmHeader::q8_matrix_bytes(kv_dim, dim))?;
+            let wv = read_bytes(&mut payload, NxmHeader::q8_matrix_bytes(kv_dim, dim))?;
+            let wo = read_bytes(&mut payload, NxmHeader::q8_matrix_bytes(dim, dim))?;
+            let rms_ffn = read_f32_vec(&mut payload, dim)?;
+            let w1 = read_bytes(&mut payload, NxmHeader::q8_matrix_bytes(hidden, dim))?;
+            let w2 = read_bytes(&mut payload, NxmHeader::q8_matrix_bytes(dim, hidden))?;
+            let w3 = read_bytes(&mut payload, NxmHeader::q8_matrix_bytes(hidden, dim))?;
             layers.push(LayerWeights {
                 rms_att,
                 wq,
@@ -163,18 +211,25 @@ impl NxmModel {
             });
         }
 
-        let rms_final = read_f32_vec(data, &mut off, dim)?;
+        let rms_final = read_f32_vec(&mut payload, dim)?;
         let w_cls = if tied_cls {
             None
         } else {
             Some(read_bytes(
-                data,
-                &mut off,
+                &mut payload,
                 NxmHeader::q8_matrix_bytes(hdr.vocab_size, dim),
             )?)
         };
-        if off != data.len() {
+        if payload.bytes_read as u64 != hdr.payload_len {
             return Err(FormatError::InvalidHyperparams("unexpected trailing model data"));
+        }
+        if (hdr.flags & FLAG_CRC32_INTEGRITY) != 0
+            && payload.crc32 != hdr.payload_crc32
+        {
+            return Err(FormatError::IntegrityMismatch {
+                expected: hdr.payload_crc32,
+                actual: payload.crc32,
+            });
         }
 
         // Precompute RoPE cos/sin table [max_seq, head_dim / 2]

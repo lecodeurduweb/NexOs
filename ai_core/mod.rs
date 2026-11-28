@@ -229,60 +229,49 @@ pub fn status() -> AiStatus {
 
 #[inline(never)]
 pub fn load_from_vfs(path: &str) -> Result<String, String> {
-    let entry = vfs::stat(path).map_err(|e| format!("VFS stat '{}': {:?}", path, e))?;
-    if entry.is_dir {
-        return Err(format!("Model path '{}' is a directory", path));
-    }
-    let staging_budget = {
-        let st = AI_STATE.lock();
-        effective_budget_bytes(st.configured_ceiling_bytes)
-    };
-    if entry.size > staging_budget {
-        return Err(format!(
-            "Model file is {} KiB, exceeding available AI arena budget of {} KiB",
-            entry.size / 1024,
-            staging_budget / 1024
-        ));
-    }
-    let mut bytes = arena_vec::ArenaVec::<u8>::zeroed(entry.size)
-        .map_err(|e| format!("AI staging allocation failed: {:?}", e))?;
-    vfs::read_file_into(path, &mut bytes, staging_budget)
-        .map_err(|e| format!("VFS read '{}': {:?}", path, e))?;
-    let budget = {
-        let st = AI_STATE.lock();
-        effective_budget_bytes(st.configured_ceiling_bytes)
-    };
-    let mdl = NxmModel::from_bytes(&bytes, budget, effective_heap_budget_bytes())
-        .map_err(|e| match e {
-            FormatError::UnsupportedGguf(g) => format!(
-                "Unsupported external GGUF v{} ({} tensors): convert to NexOS .nxm v1",
-                g.version, g.tensor_count
-            ),
-            FormatError::BudgetExceeded {
-                required_bytes,
-                budget_bytes,
-            } => format!(
-                "RAM budget exceeded: required {} KiB > budget {} KiB",
-                required_bytes / 1024,
-                budget_bytes / 1024
-            ),
-            FormatError::IntegrityMismatch { expected, actual } => format!(
-                ".nxm CRC-32 integrity check failed: expected {:#010x}, got {:#010x}",
-                expected, actual
-            ),
-            FormatError::ArenaAllocation(error) => {
-                format!("AI arena allocation failed while loading model: {:?}", error)
-            }
-            FormatError::HeapBudgetExceeded {
-                required_bytes,
-                budget_bytes,
-            } => format!(
-                "Tokenizer heap budget exceeded: required {} KiB > available {} KiB",
-                required_bytes / 1024,
-                budget_bytes / 1024
-            ),
-            other => format!("Invalid .nxm model: {:?}", other),
-        })?;
+    let heap_budget = effective_heap_budget_bytes();
+    let result = vfs::with_file_reader(path, |reader| {
+        let budget = {
+            let st = AI_STATE.lock();
+            effective_budget_bytes(st.configured_ceiling_bytes)
+        };
+        NxmModel::from_reader(reader, budget, heap_budget)
+    })
+    .map_err(|e| format!("VFS open '{}': {:?}", path, e))?;
+    let mdl = result.map_err(|e| match e {
+        FormatError::UnsupportedGguf(g) => format!(
+            "Unsupported external GGUF v{} ({} tensors): convert to NexOS .nxm v1",
+            g.version, g.tensor_count
+        ),
+        FormatError::BudgetExceeded {
+            required_bytes,
+            budget_bytes,
+        } => format!(
+            "AI arena budget exceeded: required {} KiB > available {} KiB",
+            required_bytes / 1024,
+            budget_bytes / 1024
+        ),
+        FormatError::IntegrityMismatch { expected, actual } => format!(
+            ".nxm CRC-32 integrity check failed: expected {:#010x}, got {:#010x}",
+            expected, actual
+        ),
+        FormatError::ArenaAllocation(error) => {
+            format!("AI arena allocation failed while loading model: {:?}", error)
+        }
+        FormatError::HeapBudgetExceeded {
+            required_bytes,
+            budget_bytes,
+        } => format!(
+            "Tokenizer heap budget exceeded: required {} KiB > available {} KiB",
+            required_bytes / 1024,
+            budget_bytes / 1024
+        ),
+        FormatError::HeapAllocation => {
+            String::from("Kernel heap allocation failed while loading tokenizer")
+        }
+        FormatError::ReadFailed(error) => format!("Model file read failed: {:?}", error),
+        other => format!("Invalid .nxm model: {:?}", other),
+    })?;
     let info = format!(
         "{} (dim={}, hidden={}, layers={}, heads={}, vocab={}, q=Q8_0, mem={} KiB)",
         path,

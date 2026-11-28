@@ -25,6 +25,79 @@ pub struct NxmTokenizer {
 }
 
 impl NxmTokenizer {
+    pub fn parse_stream<F>(
+        vocab_size: usize,
+        heap_budget_bytes: usize,
+        read_exact: &mut F,
+    ) -> Result<(Self, usize), FormatError>
+    where
+        F: FnMut(&mut [u8]) -> Result<(), FormatError>,
+    {
+        let entry_bytes = core::mem::size_of::<VocabEntry>()
+            .checked_mul(vocab_size)
+            .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
+        let mut estimated_bytes = entry_bytes
+            .checked_add(256 * core::mem::size_of::<Option<usize>>())
+            .and_then(|n| n.checked_add(128))
+            .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
+        if estimated_bytes > heap_budget_bytes {
+            return Err(FormatError::HeapBudgetExceeded {
+                required_bytes: estimated_bytes,
+                budget_bytes: heap_budget_bytes,
+            });
+        }
+
+        let mut vocab = Vec::new();
+        vocab
+            .try_reserve_exact(vocab_size)
+            .map_err(|_| FormatError::HeapAllocation)?;
+        let mut byte_tokens = Vec::new();
+        byte_tokens
+            .try_reserve_exact(256)
+            .map_err(|_| FormatError::HeapAllocation)?;
+        byte_tokens.resize(256, None);
+
+        for id in 0..vocab_size {
+            let mut header = [0u8; 6];
+            read_exact(&mut header)?;
+            let score = f32::from_le_bytes(header[..4].try_into().unwrap());
+            if !score.is_finite() {
+                return Err(FormatError::InvalidHyperparams("token score must be finite"));
+            }
+            let text_len = u16::from_le_bytes(header[4..6].try_into().unwrap()) as usize;
+            let token_bytes = text_len
+                .checked_mul(4)
+                .and_then(|n| n.checked_add(128))
+                .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
+            estimated_bytes = estimated_bytes
+                .checked_add(token_bytes)
+                .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
+            if estimated_bytes > heap_budget_bytes {
+                return Err(FormatError::HeapBudgetExceeded {
+                    required_bytes: estimated_bytes,
+                    budget_bytes: heap_budget_bytes,
+                });
+            }
+
+            let mut raw = Vec::new();
+            raw.try_reserve_exact(text_len)
+                .map_err(|_| FormatError::HeapAllocation)?;
+            raw.resize(text_len, 0);
+            read_exact(&mut raw)?;
+            if raw.len() == 1 && id >= 3 {
+                byte_tokens[raw[0] as usize] = Some(id);
+            }
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            vocab.push(VocabEntry {
+                text,
+                bytes: raw,
+                score,
+            });
+        }
+
+        Ok((Self { vocab, byte_tokens }, estimated_bytes))
+    }
+
     pub fn estimated_heap_bytes(
         data: &[u8],
         off: &mut usize,

@@ -50,6 +50,63 @@ pub struct Fat32<D: BlockDevice> {
     total_clusters: u32,
 }
 
+pub struct FatFileReader<'a, D: BlockDevice> {
+    fs: &'a mut Fat32<D>,
+    file_size: usize,
+    file_offset: usize,
+    cluster: u32,
+    cluster_offset: usize,
+    cluster_loaded: bool,
+    cluster_buf: Vec<u8>,
+    steps: u32,
+}
+
+impl<D: BlockDevice> FatFileReader<'_, D> {
+    pub fn len(&self) -> usize {
+        self.file_size
+    }
+
+    pub fn read_exact(&mut self, out: &mut [u8]) -> Result<(), FatError> {
+        let end = self
+            .file_offset
+            .checked_add(out.len())
+            .ok_or(FatError::CorruptFs)?;
+        if end > self.file_size {
+            return Err(FatError::BufferSizeMismatch);
+        }
+
+        let cluster_bytes = self.cluster_buf.len();
+        let mut copied = 0usize;
+        while copied < out.len() {
+            if self.cluster_offset == cluster_bytes {
+                self.cluster = self.fs.read_fat_entry(self.cluster)?;
+                self.cluster_offset = 0;
+                self.cluster_loaded = false;
+                self.steps = self.steps.saturating_add(1);
+            }
+            if !self.fs.is_valid_data_cluster(self.cluster)
+                || self.steps >= self.fs.total_clusters
+            {
+                return Err(FatError::CorruptFs);
+            }
+            if !self.cluster_loaded {
+                self.fs
+                    .dev
+                    .read_blocks(self.fs.cluster_to_lba(self.cluster), &mut self.cluster_buf)?;
+                self.cluster_loaded = true;
+            }
+            let take = (out.len() - copied).min(cluster_bytes - self.cluster_offset);
+            out[copied..copied + take].copy_from_slice(
+                &self.cluster_buf[self.cluster_offset..self.cluster_offset + take],
+            );
+            copied += take;
+            self.file_offset += take;
+            self.cluster_offset += take;
+        }
+        Ok(())
+    }
+}
+
 impl<D: BlockDevice> Fat32<D> {
     pub fn mount(mut dev: D) -> Result<Self, FatError> {
         if dev.block_size() != 512 {
@@ -376,7 +433,10 @@ impl<D: BlockDevice> Fat32<D> {
         Ok(data)
     }
 
-    pub fn read_file_into(&mut self, rel_path: &str, out: &mut [u8]) -> Result<(), FatError> {
+    pub fn open_file_reader<'a>(
+        &'a mut self,
+        rel_path: &str,
+    ) -> Result<FatFileReader<'a, D>, FatError> {
         let (parent_path, leaf) = Self::split_parent(rel_path)?;
         let dir_cluster = self.resolve_dir_cluster(parent_path)?;
         let target = Self::to_83_name(leaf);
@@ -386,39 +446,31 @@ impl<D: BlockDevice> Fat32<D> {
             .into_iter()
             .find(|e| e.name.eq_ignore_ascii_case(&target_str))
             .ok_or(FatError::NotFound)?;
-
         if entry.is_dir {
             return Err(FatError::IsDirectory);
         }
-        let file_size = entry.size as usize;
-        if out.len() != file_size {
-            return Err(FatError::BufferSizeMismatch);
-        }
-
         let cluster_bytes = (self.sectors_per_cluster * self.bytes_per_sector) as usize;
         let max_fs_bytes = (self.total_clusters as u64).saturating_mul(cluster_bytes as u64);
         if (entry.size as u64) > max_fs_bytes {
             return Err(FatError::CorruptFs);
         }
-
-        let mut cluster = entry.first_cluster;
-        let mut offset = 0usize;
-        let mut buf = alloc::vec![0u8; cluster_bytes];
-        let mut steps = 0u32;
-        while offset < out.len() {
-            if !self.is_valid_data_cluster(cluster) || steps >= self.total_clusters {
-                return Err(FatError::CorruptFs);
-            }
-            self.dev.read_blocks(self.cluster_to_lba(cluster), &mut buf)?;
-            let take = (out.len() - offset).min(cluster_bytes);
-            out[offset..offset + take].copy_from_slice(&buf[..take]);
-            offset += take;
-            if offset < out.len() {
-                cluster = self.read_fat_entry(cluster)?;
-            }
-            steps += 1;
+        let file_size = entry.size as usize;
+        let cluster = entry.first_cluster;
+        if file_size > 0 && !self.is_valid_data_cluster(cluster) {
+            return Err(FatError::CorruptFs);
         }
-        Ok(())
+        let cluster_buf = alloc::vec![0u8; cluster_bytes];
+
+        Ok(FatFileReader {
+            fs: self,
+            file_size,
+            file_offset: 0,
+            cluster,
+            cluster_offset: 0,
+            cluster_loaded: false,
+            cluster_buf,
+            steps: 0,
+        })
     }
 
     fn upsert_dir_entry(

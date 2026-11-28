@@ -13,7 +13,7 @@ use crate::drivers::block::cache::{BlockCacheStats, CachedBlockDevice};
 use crate::drivers::block::{BlockDevice, BlockError};
 use crate::filesystem::fat32::{Fat32, FatError};
 use crate::filesystem::part::PartitionBlockDevice;
-use crate::sync::SpinLock;
+use crate::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VfsMeta {
@@ -61,6 +61,46 @@ pub enum VfsError {
     ReadOnly,
     DiskFull,
     IoError,
+}
+
+pub trait VfsFileReader {
+    fn len(&self) -> usize;
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), VfsError>;
+}
+
+struct SliceFileReader<'a> {
+    data: &'a [u8],
+    offset: usize,
+}
+
+impl VfsFileReader for SliceFileReader<'_> {
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), VfsError> {
+        let end = self
+            .offset
+            .checked_add(out.len())
+            .ok_or(VfsError::BufferSizeMismatch)?;
+        let source = self
+            .data
+            .get(self.offset..end)
+            .ok_or(VfsError::BufferSizeMismatch)?;
+        out.copy_from_slice(source);
+        self.offset = end;
+        Ok(())
+    }
+}
+
+impl<'a, D: BlockDevice> VfsFileReader for crate::filesystem::fat32::FatFileReader<'a, D> {
+    fn len(&self) -> usize {
+        crate::filesystem::fat32::FatFileReader::len(self)
+    }
+
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), VfsError> {
+        crate::filesystem::fat32::FatFileReader::read_exact(self, out).map_err(Into::into)
+    }
 }
 
 impl From<FatError> for VfsError {
@@ -172,7 +212,7 @@ impl BlockDevice for OwnedDiskPartition {
     }
 }
 
-static VFS: SpinLock<VfsState> = SpinLock::new(VfsState::empty());
+static VFS: Mutex<VfsState> = Mutex::new(VfsState::empty());
 
 fn normalize_rel(raw: &str) -> Result<String, VfsError> {
     let trimmed = raw.trim_matches('/');
@@ -387,24 +427,25 @@ pub fn read_file_limited(path: &str, max_bytes: usize) -> Result<Vec<u8>, VfsErr
     Err(VfsError::InvalidPath)
 }
 
-pub fn read_file_into(path: &str, out: &mut [u8], max_bytes: usize) -> Result<(), VfsError> {
-    if out.len() > max_bytes {
-        return Err(VfsError::FileTooLarge);
-    }
+pub fn with_file_reader<T, E, F>(
+    path: &str,
+    callback: F,
+) -> Result<Result<T, E>, VfsError>
+where
+    F: FnOnce(&mut dyn VfsFileReader) -> Result<T, E>,
+{
     let mut vfs = VFS.lock();
     if let Some(rel_raw) = path.strip_prefix("/ram/") {
         let rel = normalize_rel(rel_raw)?;
         let data = &vfs.ram_files.get(&rel).ok_or(VfsError::NotFound)?.data;
-        if data.len() != out.len() {
-            return Err(VfsError::BufferSizeMismatch);
-        }
-        out.copy_from_slice(data);
-        return Ok(());
+        let mut reader = SliceFileReader { data, offset: 0 };
+        return Ok(callback(&mut reader));
     }
     if let Some(rel_raw) = path.strip_prefix("/disk/") {
         let rel = normalize_rel(rel_raw)?;
         let fs = vfs.disk_fs.as_mut().ok_or(VfsError::NotMounted)?;
-        return fs.read_file_into(&rel, out).map_err(Into::into);
+        let mut reader = fs.open_file_reader(&rel)?;
+        return Ok(callback(&mut reader));
     }
     Err(VfsError::InvalidPath)
 }

@@ -51,7 +51,9 @@ pub enum FormatError {
     IntegrityMismatch { expected: u32, actual: u32 },
     BudgetExceeded { required_bytes: usize, budget_bytes: usize },
     HeapBudgetExceeded { required_bytes: usize, budget_bytes: usize },
+    HeapAllocation,
     ArenaAllocation(crate::memory::ai_arena::AiArenaError),
+    ReadFailed(crate::filesystem::vfs::VfsError),
 }
 
 fn rd_u32(data: &[u8], off: usize) -> Result<u32, FormatError> {
@@ -85,6 +87,21 @@ pub fn inspect_gguf(data: &[u8]) -> Option<GgufSummary> {
 
 impl NxmHeader {
     pub fn parse(data: &[u8]) -> Result<Self, FormatError> {
+        let hdr = Self::parse_header(data, data.len())?;
+        let actual_payload = &data[NXM_HEADER_SIZE..];
+        if (hdr.flags & FLAG_CRC32_INTEGRITY) != 0 {
+            let actual_crc = crate::security::sha256::crc32(actual_payload);
+            if actual_crc != hdr.payload_crc32 {
+                return Err(FormatError::IntegrityMismatch {
+                    expected: hdr.payload_crc32,
+                    actual: actual_crc,
+                });
+            }
+        }
+        Ok(hdr)
+    }
+
+    pub fn parse_header(data: &[u8], total_file_size: usize) -> Result<Self, FormatError> {
         if data.len() < NXM_HEADER_SIZE {
             if let Some(g) = inspect_gguf(data) {
                 return Err(FormatError::UnsupportedGguf(g));
@@ -148,21 +165,11 @@ impl NxmHeader {
             return Err(FormatError::InvalidHyperparams("max_seq out of range"));
         }
 
-        let actual_payload = &data[NXM_HEADER_SIZE..];
-        if (actual_payload.len() as u64) < payload_len {
-            return Err(FormatError::TruncatedData);
-        }
-        if actual_payload.len() as u64 != payload_len {
+        let actual_payload_len = total_file_size
+            .checked_sub(NXM_HEADER_SIZE)
+            .ok_or(FormatError::TruncatedData)?;
+        if actual_payload_len as u64 != payload_len {
             return Err(FormatError::InvalidHyperparams("payload length mismatch"));
-        }
-        if (flags & FLAG_CRC32_INTEGRITY) != 0 {
-            let actual_crc = crate::security::sha256::crc32(actual_payload);
-            if actual_crc != payload_crc32 {
-                return Err(FormatError::IntegrityMismatch {
-                    expected: payload_crc32,
-                    actual: actual_crc,
-                });
-            }
         }
 
         Ok(Self {
