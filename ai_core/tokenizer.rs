@@ -20,7 +20,6 @@ struct VocabEntry {
 #[derive(Clone)]
 pub struct NxmTokenizer {
     vocab: Vec<VocabEntry>,
-    byte_tokens: Vec<Option<usize>>,
     token_order: Vec<usize>,
     first_byte_offsets: [usize; 257],
 }
@@ -41,13 +40,12 @@ impl NxmTokenizer {
             .checked_mul(vocab_size)
             .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
         let mut estimated_bytes = entry_bytes
-            .checked_add(256 * core::mem::size_of::<Option<usize>>())
+            .checked_add(257 * core::mem::size_of::<usize>())
             .and_then(|n| {
                 vocab_size
                     .checked_mul(core::mem::size_of::<usize>())
                     .and_then(|token_order_bytes| n.checked_add(token_order_bytes))
             })
-            .and_then(|n| n.checked_add(257 * core::mem::size_of::<usize>()))
             .and_then(|n| n.checked_add(128))
             .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
         if estimated_bytes > heap_budget_bytes {
@@ -61,13 +59,8 @@ impl NxmTokenizer {
         vocab
             .try_reserve_exact(vocab_size)
             .map_err(|_| FormatError::HeapAllocation)?;
-        let mut byte_tokens = Vec::new();
-        byte_tokens
-            .try_reserve_exact(256)
-            .map_err(|_| FormatError::HeapAllocation)?;
-        byte_tokens.resize(256, None);
 
-        for id in 0..vocab_size {
+        for _ in 0..vocab_size {
             let mut header = [0u8; 6];
             read_exact(&mut header)?;
             let score = f32::from_le_bytes(header[..4].try_into().unwrap());
@@ -99,9 +92,6 @@ impl NxmTokenizer {
                 .map_err(|_| FormatError::HeapAllocation)?;
             raw.resize(text_len, 0);
             read_exact(&mut raw)?;
-            if raw.len() == 1 && id >= 3 {
-                byte_tokens[raw[0] as usize] = Some(id);
-            }
             let text = String::from_utf8_lossy(&raw).into_owned();
             vocab.push(VocabEntry {
                 text,
@@ -110,14 +100,11 @@ impl NxmTokenizer {
             });
         }
 
-        let tokenizer = Self::with_index(vocab, byte_tokens)?;
+        let tokenizer = Self::with_index(vocab)?;
         Ok((tokenizer, estimated_bytes))
     }
 
-    fn with_index(
-        vocab: Vec<VocabEntry>,
-        byte_tokens: Vec<Option<usize>>,
-    ) -> Result<Self, FormatError> {
+    fn with_index(vocab: Vec<VocabEntry>) -> Result<Self, FormatError> {
         let mut token_order = Vec::new();
         token_order
             .try_reserve_exact(vocab.len().saturating_sub(3))
@@ -139,7 +126,6 @@ impl NxmTokenizer {
 
         Ok(Self {
             vocab,
-            byte_tokens,
             token_order,
             first_byte_offsets,
         })
@@ -157,13 +143,12 @@ impl NxmTokenizer {
             .checked_mul(vocab_size)
             .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
         let mut bytes = entry_bytes
-            .checked_add(256 * core::mem::size_of::<Option<usize>>())
+            .checked_add(257 * core::mem::size_of::<usize>())
             .and_then(|n| {
                 vocab_size
                     .checked_mul(core::mem::size_of::<usize>())
                     .and_then(|token_order_bytes| n.checked_add(token_order_bytes))
             })
-            .and_then(|n| n.checked_add(257 * core::mem::size_of::<usize>()))
             .and_then(|n| n.checked_add(128))
             .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
 
@@ -209,13 +194,8 @@ impl NxmTokenizer {
         vocab
             .try_reserve_exact(vocab_size)
             .map_err(|_| FormatError::HeapAllocation)?;
-        let mut byte_tokens = Vec::new();
-        byte_tokens
-            .try_reserve_exact(256)
-            .map_err(|_| FormatError::HeapAllocation)?;
-        byte_tokens.resize(256, None);
 
-        for id in 0..vocab_size {
+        for _ in 0..vocab_size {
             let header_end = off
                 .checked_add(6)
                 .ok_or(FormatError::InvalidHyperparams("tokenizer offset overflow"))?;
@@ -237,9 +217,6 @@ impl NxmTokenizer {
                 .get(header_end..text_end)
                 .ok_or(FormatError::TruncatedData)?;
 
-            if raw.len() == 1 && id >= 3 {
-                byte_tokens[raw[0] as usize] = Some(id);
-            }
             let mut bytes = Vec::new();
             bytes
                 .try_reserve_exact(tlen)
@@ -254,7 +231,7 @@ impl NxmTokenizer {
             *off = text_end;
         }
 
-        Self::with_index(vocab, byte_tokens)
+        Self::with_index(vocab)
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -396,9 +373,7 @@ impl NxmTokenizer {
                 score: *score,
             })
             .collect();
-        let mut byte_tokens = alloc::vec![None; 256];
-        byte_tokens[b'b' as usize] = Some(4);
-        let tokenizer = Self::with_index(vocab, byte_tokens)
+        let tokenizer = Self::with_index(vocab)
             .map_err(|_| "Tokenizer self-test allocation failed")?;
         if tokenizer.encode_limited("ab", true, 8)? != [TOKEN_BOS, 5] {
             return Err("Tokenizer Viterbi segmentation check failed");
