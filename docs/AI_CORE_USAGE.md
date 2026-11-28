@@ -12,7 +12,9 @@ python3 scripts/mk_test_disk.py build/test_disk.img
 - `MODEL.NXM` (`103 262 B`) : chargé automatiquement au démarrage sur `/disk/MODEL.NXM`.
 - `BAD.GGF` (`64 B`) : en-tête GGUF v3 permettant de vérifier le rejet diagnostique des modèles non convertis.
 
-Le heap noyau actuel est limité à 64 Mio et partagé avec les autres services. Le chemin actuel du moteur plafonne donc son budget de modèle à 48 Mio et conserve 16 Mio pour le reste du noyau. Une arène AI indépendante peut réserver progressivement jusqu'à 5 Gio virtuels par défaut (limite configurable à 8 Gio) tout en préservant `max(128 Mio, 25 % de la RAM détectée)`, plus 17 Mio de marge pour ses tables de pages. Les tenseurs du moteur ne sont pas encore migrés vers cette arène : les grands modèles ne peuvent donc pas encore exploiter cette capacité.
+Le heap noyau reste plafonné à 64 Mio. Le staging `.nxm`, les poids, le cache KV et les buffers d'inférence sont alloués dans l'arène AI dédiée (plafond virtuel par défaut de 5 Gio, au plus 8 Gio), et non dans le heap. La RAM disponible est déterminée par l'allocateur physique et reste bornée par sa réserve système `max(128 Mio, 25 % de la RAM détectée)` et sa marge de tables de pages. Le tokenizer et les petites structures restent sur le heap et sont limités par son budget disponible.
+
+Le chargeur lit le fichier directement dans un tampon de l'arène, sans le copier d'abord dans le heap du noyau. Il construit ensuite les tenseurs dans l'arène puis libère le tampon source. Cette première intégration conserve temporairement le fichier entier pendant la construction du modèle : le pic mémoire doit pouvoir contenir à la fois le fichier et le modèle chargé. Un parseur réellement incrémental, qui éliminerait ce doublon, reste à faire.
 Les prompts d'inférence sont limités à 4 096 octets, et le contexte d'entrée est tronqué pour réserver la place aux tokens de sortie demandés (64 au maximum).
 
 ## 2. Utilisation depuis le Shell EL0 (`nexos#`, via `SYS_AI_CMD = 29`)

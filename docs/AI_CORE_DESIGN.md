@@ -25,9 +25,9 @@
 
 ## 3. Gouvernance Mémoire & Supervision (`ai_core/mod.rs`)
 
-- **Budget effectif** : plafonné à **48 Mio** par défaut, puis borné à la mémoire physique libre (réserve système de 128 Mio) et à l'espace libre du heap noyau moins une réserve de 16 Mio. Le heap global reste limité à 64 Mio et est partagé avec tous les services : les 8 Gio du Pi 4 ne sont pas directement disponibles aux vecteurs du moteur.
+- **Budget effectif** : plafonné à **5 Gio virtuels** par défaut, puis borné à l'arène et à la mémoire physique réellement libre. L'allocateur physique conserve `max(128 Mio, 25 % des cadres RAM détectés)` et sa marge de tables de pages. Le heap global reste limité à 64 Mio ; seuls le tokenizer et les petites structures temporaires y sont alloués.
 - **Zéro swap sur carte SD** : vérification stricte `required_bytes <= active_budget_bytes` avant toute allocation de tenseurs.
-- **Admission avant lecture** : la taille du fichier modèle est vérifiée avec `stat` avant son chargement temporaire en RAM. Le calcul du budget inclut les buffers d'inférence, le cache KV et la mémoire du tokenizer.
+- **Admission avant lecture** : la taille du fichier modèle est vérifiée avec `stat` avant allocation d'un tampon dans l'arène AI. Le VFS/FAT32 lit dans ce tampon sans construire une copie complète dans le heap noyau. La construction du modèle copie les poids dans des allocations d'arène dédiées, puis libère le tampon source ; le budget d'admission tient compte du pic file + modèle.
 - **Démon supervisé** : enregistré sous le nom `ai-core` dans `kernel/services.rs` (priorité `135`, politique `RestartPolicy::Always`).
 
 ### Arène physique dédiée (`memory/ai_arena.rs`)
@@ -35,7 +35,7 @@
 - L'allocateur physique maintient des bitmaps séparés pour disponibilité, allocation et propriété AI. Les chemins de libération noyau et AI sont distincts : `free_frame` refuse les cadres AI, et `free_ai_frame` refuse les cadres noyau, réservés, hors RAM, non alloués ou déjà libérés.
 - L'arène utilise une plage virtuelle EL1 propre (`0x0000_3000_0000_0000`), réserve les cadres physiques au fur et à mesure, les mappe sans remplacer une traduction existante, et préserve `max(128 Mio, 25 % des cadres RAM détectés)`, plus une marge de 17 Mio pour les tables de pages du mapping 4 Kio.
 - La limite virtuelle est configurable jusqu'à 8 Gio (5 Gio par défaut). Le plafond du heap noyau reste 64 Mio. Les allocations de l'arène sont alignées, initialisées à zéro, libérables et les pages libres en fin d'arène peuvent être désallouées.
-- **Limite actuelle** : les poids, caches et tenseurs de `NxmModel` utilisent encore le chemin borné sur le heap noyau. L'arène est initialisée et soumise à un autotest de démarrage, mais n'est pas encore l'allocateur du moteur d'inférence. Sa compilation et ses tests QEMU doivent être vérifiés avant de considérer cette étape validée.
+- **Limite actuelle** : le staging complet du fichier reste résident pendant la construction du modèle, ce qui requiert temporairement mémoire pour le fichier et le modèle. Le parseur incrémental, la validation avec des poids pré-entraînés représentatifs et les essais sur Pi 4 physique restent à faire.
 
 ## 4. Mesures Vérifiées (QEMU `virt`, Cortex-A72)
 

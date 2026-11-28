@@ -8,9 +8,9 @@
 |---|---|---|---|---|
 | Image noyau chargée (`.text`+`.rodata`+`.data`+`.bss`+pile) | ≤ 32 Mio | `404 072 B` (`395 KiB` `.bin` / `546 KiB` `.elf`) | *NON TESTÉ SUR MATÉRIEL* (`408 168 B` `kernel8.img`) | 3 segments W^X ; `0x40080000` QEMU / `0x80000` Pi 4 |
 | Allocateur physique (`memory/phys.rs`) | ≤ 4 Mio | **96 Kio** pour 1 Gio RAM (`768 Kio` pour 8 Gio) | *NON TESTÉ SUR MATÉRIEL* | Trois bitmaps dynamiques : disponibilité, allocation et propriété AI |
-| Heap noyau (`memory/heap.rs`) | ≤ 64 Mio | **413–426 Kio utilisés / 3 276–3 354 Kio mappés** (plafond 64 Mio) | *NON TESTÉ SUR MATÉRIEL* | Inclut buffers TLS/VFS et l'ancien chemin AI |
+| Heap noyau (`memory/heap.rs`) | ≤ 64 Mio | **413–426 Kio utilisés / 3 276–3 354 Kio mappés** (plafond 64 Mio) | *NON TESTÉ SUR MATÉRIEL* | Inclut les buffers TLS/VFS et le tokenizer AI |
 | Userspace EL0 (`init.bin` + piles noyau tâches) | ≤ 512 Mio | `12 288 B` `init.bin` (`0` seg `RWE`), ~350 Kio total | *NON TESTÉ SUR MATÉRIEL* | Libération auto via `reap_exited()` |
-| NexOS AI Core (`ai_core/`) | 48 Mio (budget modèle actuel) | **À remesurer** après comptage complet des allocations | *NON TESTÉ SUR MATÉRIEL* | L'arène dédiée est limitée à 5 Gio virtuels par défaut (configurable à 8 Gio), mais le moteur n'y alloue pas encore ses tenseurs ; réserve physique `max(128 Mio, 25 % RAM)` + 17 Mio pour les tables de pages |
+| NexOS AI Core (`ai_core/`) | 5 Gio virtuels par défaut (plafond d'arène ; RAM réelle détectée) | **À revalider** après intégration des tenseurs dans l'arène | *NON TESTÉ SUR MATÉRIEL* | Staging, poids, cache KV et buffers d'inférence dans l'arène ; le tokenizer reste sur le heap. Réserve physique `max(128 Mio, 25 % RAM)` + 17 Mio pour les tables de pages ; le staging complet reste temporaire pendant le parsing |
 | Marge libre système | ≥ ~1,8 Gio | **1 018 Mio libres** sur `1 024 Mio` | *NON TESTÉ SUR MATÉRIEL* | Régions réservées DTB respectées |
 
 ## 2. Journal des Mesures Réelles Vérifiées (`tests/run_all.py`)

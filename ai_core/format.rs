@@ -50,6 +50,8 @@ pub enum FormatError {
     TruncatedData,
     IntegrityMismatch { expected: u32, actual: u32 },
     BudgetExceeded { required_bytes: usize, budget_bytes: usize },
+    HeapBudgetExceeded { required_bytes: usize, budget_bytes: usize },
+    ArenaAllocation(crate::memory::ai_arena::AiArenaError),
 }
 
 fn rd_u32(data: &[u8], off: usize) -> Result<u32, FormatError> {
@@ -213,12 +215,13 @@ impl NxmHeader {
             + self.n_heads * self.max_seq
             + self.hidden_dim * 2
             + self.vocab_size;
+        let allocation_count = self.n_layers * 11 + 16;
         emb_bytes
             + cls_bytes
             + self.n_layers * (per_layer_q8 + per_layer_f32)
             + kv_cache_bytes
             + rope_bytes
             + scratch_elements * 4
-            + 32 * 1024
+            + allocation_count * 64
     }
 }

@@ -29,6 +29,7 @@ pub enum FatError {
     NotEmpty,
     DiskFull,
     CorruptFs,
+    BufferSizeMismatch,
     Block(BlockError),
 }
 
@@ -373,6 +374,51 @@ impl<D: BlockDevice> Fat32<D> {
         }
 
         Ok(data)
+    }
+
+    pub fn read_file_into(&mut self, rel_path: &str, out: &mut [u8]) -> Result<(), FatError> {
+        let (parent_path, leaf) = Self::split_parent(rel_path)?;
+        let dir_cluster = self.resolve_dir_cluster(parent_path)?;
+        let target = Self::to_83_name(leaf);
+        let target_str = Self::format_83_name(&target);
+        let entry = self
+            .list_dir_cluster(dir_cluster)?
+            .into_iter()
+            .find(|e| e.name.eq_ignore_ascii_case(&target_str))
+            .ok_or(FatError::NotFound)?;
+
+        if entry.is_dir {
+            return Err(FatError::IsDirectory);
+        }
+        let file_size = entry.size as usize;
+        if out.len() != file_size {
+            return Err(FatError::BufferSizeMismatch);
+        }
+
+        let cluster_bytes = (self.sectors_per_cluster * self.bytes_per_sector) as usize;
+        let max_fs_bytes = (self.total_clusters as u64).saturating_mul(cluster_bytes as u64);
+        if (entry.size as u64) > max_fs_bytes {
+            return Err(FatError::CorruptFs);
+        }
+
+        let mut cluster = entry.first_cluster;
+        let mut offset = 0usize;
+        let mut buf = alloc::vec![0u8; cluster_bytes];
+        let mut steps = 0u32;
+        while offset < out.len() {
+            if !self.is_valid_data_cluster(cluster) || steps >= self.total_clusters {
+                return Err(FatError::CorruptFs);
+            }
+            self.dev.read_blocks(self.cluster_to_lba(cluster), &mut buf)?;
+            let take = (out.len() - offset).min(cluster_bytes);
+            out[offset..offset + take].copy_from_slice(&buf[..take]);
+            offset += take;
+            if offset < out.len() {
+                cluster = self.read_fat_entry(cluster)?;
+            }
+            steps += 1;
+        }
+        Ok(())
     }
 
     fn upsert_dir_entry(

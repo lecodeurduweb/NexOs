@@ -10,6 +10,7 @@ pub mod tensor;
 pub mod tokenizer;
 pub mod agents;
 pub mod memory;
+mod arena_vec;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -19,7 +20,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::filesystem::vfs;
 use crate::klog;
 use crate::log::LogLevel;
-use crate::memory::{heap, phys};
+use crate::memory::{ai_arena, heap};
 use crate::scheduler;
 use crate::services::{self, RestartPolicy};
 use crate::sync::Mutex;
@@ -27,9 +28,8 @@ use crate::sync::Mutex;
 use format::FormatError;
 use model::{InferResult, NxmModel, ABORT_FLAG};
 
-/// AI model budget ceiling. The 64 MiB kernel heap is shared with the whole OS.
-pub const DEFAULT_CONFIG_CEILING_BYTES: usize = 48 * 1024 * 1024;
-const MIN_SYSTEM_RESERVE_BYTES: usize = 128 * 1024 * 1024;
+/// AI model ceiling. Availability is additionally bounded by detected free RAM.
+pub const DEFAULT_CONFIG_CEILING_BYTES: usize = ai_arena::DEFAULT_AI_LIMIT_BYTES;
 const AI_HEAP_RESERVE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROMPT_BYTES: usize = 4096;
 
@@ -78,16 +78,21 @@ static AI_STATE: Mutex<AiCoreState> = Mutex::new(AiCoreState::new());
 static AI_READY: AtomicBool = AtomicBool::new(false);
 
 pub fn effective_budget_bytes(configured_ceiling: usize) -> usize {
-    let ps = phys::stats();
-    let phys_cap = ps
-        .free_frames
-        .saturating_mul(phys::PAGE_SIZE)
-        .saturating_sub(MIN_SYSTEM_RESERVE_BYTES);
+    let arena = ai_arena::stats();
+    let arena_cap = arena
+        .configured_limit_bytes
+        .saturating_sub(arena.used_bytes);
+    let phys_cap = arena
+        .physical_free_bytes
+        .saturating_sub(arena.physical_reserve_bytes);
+    configured_ceiling.min(phys_cap).min(arena_cap)
+}
+
+fn effective_heap_budget_bytes() -> usize {
     let hs = heap::stats();
-    let heap_cap = heap::MAX_HEAP_BYTES
+    heap::MAX_HEAP_BYTES
         .saturating_sub(hs.used_bytes)
-        .saturating_sub(AI_HEAP_RESERVE_BYTES);
-    configured_ceiling.min(phys_cap).min(heap_cap)
+        .saturating_sub(AI_HEAP_RESERVE_BYTES)
 }
 
 pub fn init() {
@@ -118,7 +123,7 @@ pub fn init() {
     klog!(
         LogLevel::Info,
         "ai",
-        "Dedicated AI arena self-test passed (limit={} MiB, alignment/zeroing/free/limit-saturation verified; model tensors still use the bounded kernel-heap path)",
+        "Dedicated AI arena self-test passed (limit={} MiB, alignment/zeroing/free/limit-saturation verified)",
         crate::memory::ai_arena::DEFAULT_AI_LIMIT_BYTES / (1024 * 1024)
     );
 
@@ -224,40 +229,60 @@ pub fn status() -> AiStatus {
 
 #[inline(never)]
 pub fn load_from_vfs(path: &str) -> Result<String, String> {
+    let entry = vfs::stat(path).map_err(|e| format!("VFS stat '{}': {:?}", path, e))?;
+    if entry.is_dir {
+        return Err(format!("Model path '{}' is a directory", path));
+    }
     let staging_budget = {
         let st = AI_STATE.lock();
         effective_budget_bytes(st.configured_ceiling_bytes)
     };
-    let bytes = vfs::read_file_limited(path, staging_budget).map_err(|e| match e {
-        vfs::VfsError::FileTooLarge => format!(
-            "Model file exceeds available AI staging budget of {} KiB",
+    if entry.size > staging_budget {
+        return Err(format!(
+            "Model file is {} KiB, exceeding available AI arena budget of {} KiB",
+            entry.size / 1024,
             staging_budget / 1024
-        ),
-        other => format!("VFS read '{}': {:?}", path, other),
-    })?;
+        ));
+    }
+    let mut bytes = arena_vec::ArenaVec::<u8>::zeroed(entry.size)
+        .map_err(|e| format!("AI staging allocation failed: {:?}", e))?;
+    vfs::read_file_into(path, &mut bytes, staging_budget)
+        .map_err(|e| format!("VFS read '{}': {:?}", path, e))?;
     let budget = {
         let st = AI_STATE.lock();
         effective_budget_bytes(st.configured_ceiling_bytes)
     };
-    let mdl = NxmModel::from_bytes(&bytes, budget).map_err(|e| match e {
-        FormatError::UnsupportedGguf(g) => format!(
-            "Unsupported external GGUF v{} ({} tensors): convert to NexOS .nxm v1",
-            g.version, g.tensor_count
-        ),
-        FormatError::BudgetExceeded {
-            required_bytes,
-            budget_bytes,
-        } => format!(
-            "RAM budget exceeded: required {} KiB > budget {} KiB",
-            required_bytes / 1024,
-            budget_bytes / 1024
-        ),
-        FormatError::IntegrityMismatch { expected, actual } => format!(
-            ".nxm CRC-32 integrity check failed: expected {:#010x}, got {:#010x}",
-            expected, actual
-        ),
-        other => format!("Invalid .nxm model: {:?}", other),
-    })?;
+    let mdl = NxmModel::from_bytes(&bytes, budget, effective_heap_budget_bytes())
+        .map_err(|e| match e {
+            FormatError::UnsupportedGguf(g) => format!(
+                "Unsupported external GGUF v{} ({} tensors): convert to NexOS .nxm v1",
+                g.version, g.tensor_count
+            ),
+            FormatError::BudgetExceeded {
+                required_bytes,
+                budget_bytes,
+            } => format!(
+                "RAM budget exceeded: required {} KiB > budget {} KiB",
+                required_bytes / 1024,
+                budget_bytes / 1024
+            ),
+            FormatError::IntegrityMismatch { expected, actual } => format!(
+                ".nxm CRC-32 integrity check failed: expected {:#010x}, got {:#010x}",
+                expected, actual
+            ),
+            FormatError::ArenaAllocation(error) => {
+                format!("AI arena allocation failed while loading model: {:?}", error)
+            }
+            FormatError::HeapBudgetExceeded {
+                required_bytes,
+                budget_bytes,
+            } => format!(
+                "Tokenizer heap budget exceeded: required {} KiB > available {} KiB",
+                required_bytes / 1024,
+                budget_bytes / 1024
+            ),
+            other => format!("Invalid .nxm model: {:?}", other),
+        })?;
     let info = format!(
         "{} (dim={}, hidden={}, layers={}, heads={}, vocab={}, q=Q8_0, mem={} KiB)",
         path,

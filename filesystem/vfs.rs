@@ -53,6 +53,7 @@ pub enum VfsError {
     AlreadyExists,
     InvalidPath,
     FileTooLarge,
+    BufferSizeMismatch,
     NotMounted,
     NotEmpty,
     IsDirectory,
@@ -70,6 +71,7 @@ impl From<FatError> for VfsError {
             FatError::IsDirectory => VfsError::IsDirectory,
             FatError::NotDirectory => VfsError::NotDirectory,
             FatError::NotEmpty => VfsError::NotEmpty,
+            FatError::BufferSizeMismatch => VfsError::BufferSizeMismatch,
             FatError::DiskFull => VfsError::DiskFull,
             FatError::Block(BlockError::ReadOnly) => VfsError::ReadOnly,
             _ => VfsError::IoError,
@@ -381,6 +383,28 @@ pub fn read_file_limited(path: &str, max_bytes: usize) -> Result<Vec<u8>, VfsErr
             return Err(VfsError::FileTooLarge);
         }
         return Ok(fs.read_file(&rel)?);
+    }
+    Err(VfsError::InvalidPath)
+}
+
+pub fn read_file_into(path: &str, out: &mut [u8], max_bytes: usize) -> Result<(), VfsError> {
+    if out.len() > max_bytes {
+        return Err(VfsError::FileTooLarge);
+    }
+    let mut vfs = VFS.lock();
+    if let Some(rel_raw) = path.strip_prefix("/ram/") {
+        let rel = normalize_rel(rel_raw)?;
+        let data = &vfs.ram_files.get(&rel).ok_or(VfsError::NotFound)?.data;
+        if data.len() != out.len() {
+            return Err(VfsError::BufferSizeMismatch);
+        }
+        out.copy_from_slice(data);
+        return Ok(());
+    }
+    if let Some(rel_raw) = path.strip_prefix("/disk/") {
+        let rel = normalize_rel(rel_raw)?;
+        let fs = vfs.disk_fs.as_mut().ok_or(VfsError::NotMounted)?;
+        return fs.read_file_into(&rel, out).map_err(Into::into);
     }
     Err(VfsError::InvalidPath)
 }

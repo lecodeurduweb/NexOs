@@ -2,7 +2,6 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::TryInto;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -10,26 +9,27 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::arch::timer;
 
 use super::format::{FormatError, NxmHeader, FLAG_TIED_CLS, Q8_BLOCK_BYTES, Q8_BLOCK_ELEMS};
+use super::arena_vec::ArenaVec;
 use super::tensor::{dequant_row_q8_0, dot_f32, gemv_q8_0, powf, rmsnorm, siluf, sin_cos_f32, softmax};
 use super::tokenizer::{NxmTokenizer, TOKEN_EOS};
 
 pub static ABORT_FLAG: AtomicBool = AtomicBool::new(false);
 
 struct LayerWeights {
-    rms_att: Vec<f32>,
-    wq: Vec<u8>,
-    wk: Vec<u8>,
-    wv: Vec<u8>,
-    wo: Vec<u8>,
-    rms_ffn: Vec<f32>,
-    w1: Vec<u8>,
-    w2: Vec<u8>,
-    w3: Vec<u8>,
+    rms_att: ArenaVec<f32>,
+    wq: ArenaVec<u8>,
+    wk: ArenaVec<u8>,
+    wv: ArenaVec<u8>,
+    wo: ArenaVec<u8>,
+    rms_ffn: ArenaVec<f32>,
+    w1: ArenaVec<u8>,
+    w2: ArenaVec<u8>,
+    w3: ArenaVec<u8>,
 }
 
 struct KvLayerCache {
-    k: Vec<f32>, // [max_seq * kv_dim]
-    v: Vec<f32>, // [max_seq * kv_dim]
+    k: ArenaVec<f32>, // [max_seq * kv_dim]
+    v: ArenaVec<f32>, // [max_seq * kv_dim]
 }
 
 pub struct InferResult {
@@ -46,65 +46,74 @@ pub struct NxmModel {
     pub hdr: NxmHeader,
     pub tokenizer: NxmTokenizer,
     pub mem_bytes: usize,
-    tok_emb: Vec<u8>,
+    tok_emb: ArenaVec<u8>,
     layers: Vec<LayerWeights>,
-    rms_final: Vec<f32>,
-    w_cls: Option<Vec<u8>>,
-    rope_cos: Vec<f32>,
-    rope_sin: Vec<f32>,
+    rms_final: ArenaVec<f32>,
+    w_cls: Option<ArenaVec<u8>>,
+    rope_cos: ArenaVec<f32>,
+    rope_sin: ArenaVec<f32>,
     kv_cache: Vec<KvLayerCache>,
     // Preallocated scratch buffers
-    x: Vec<f32>,
-    xb: Vec<f32>,
-    xb2: Vec<f32>,
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    att: Vec<f32>,
-    hb: Vec<f32>,
-    hb2: Vec<f32>,
-    logits: Vec<f32>,
+    x: ArenaVec<f32>,
+    xb: ArenaVec<f32>,
+    xb2: ArenaVec<f32>,
+    q: ArenaVec<f32>,
+    k: ArenaVec<f32>,
+    v: ArenaVec<f32>,
+    att: ArenaVec<f32>,
+    hb: ArenaVec<f32>,
+    hb2: ArenaVec<f32>,
+    logits: ArenaVec<f32>,
     rng_state: u64,
 }
 
-fn read_bytes(data: &[u8], off: &mut usize, len: usize) -> Result<Vec<u8>, FormatError> {
-    let slice = data
-        .get(*off..*off + len)
-        .ok_or(FormatError::TruncatedData)?;
-    *off += len;
-    Ok(Vec::from(slice))
+fn read_bytes(data: &[u8], off: &mut usize, len: usize) -> Result<ArenaVec<u8>, FormatError> {
+    let end = off.checked_add(len).ok_or(FormatError::TruncatedData)?;
+    let slice = data.get(*off..end).ok_or(FormatError::TruncatedData)?;
+    let result = ArenaVec::from_slice(slice).map_err(FormatError::ArenaAllocation)?;
+    *off = end;
+    Ok(result)
 }
 
-fn read_f32_vec(data: &[u8], off: &mut usize, count: usize) -> Result<Vec<f32>, FormatError> {
-    let bytes = count * 4;
-    let slice = data
-        .get(*off..*off + bytes)
-        .ok_or(FormatError::TruncatedData)?;
-    *off += bytes;
-    let mut out = Vec::with_capacity(count);
-    for ch in slice.chunks_exact(4) {
-        out.push(f32::from_le_bytes(ch.try_into().unwrap()));
+fn read_f32_vec(data: &[u8], off: &mut usize, count: usize) -> Result<ArenaVec<f32>, FormatError> {
+    let bytes = count.checked_mul(4).ok_or(FormatError::TruncatedData)?;
+    let end = off.checked_add(bytes).ok_or(FormatError::TruncatedData)?;
+    let slice = data.get(*off..end).ok_or(FormatError::TruncatedData)?;
+    let mut out = ArenaVec::zeroed(count).map_err(FormatError::ArenaAllocation)?;
+    for (dst, ch) in out.iter_mut().zip(slice.chunks_exact(4)) {
+        *dst = f32::from_le_bytes(ch.try_into().unwrap());
     }
+    *off = end;
     Ok(out)
 }
 
 impl NxmModel {
     #[inline(never)]
-    pub fn from_bytes(data: &[u8], budget_bytes: usize) -> Result<Box<Self>, FormatError> {
+    pub fn from_bytes(
+        data: &[u8],
+        budget_bytes: usize,
+        heap_budget_bytes: usize,
+    ) -> Result<Box<Self>, FormatError> {
         let hdr = NxmHeader::parse(data)?;
         let mut vocab_end = 64usize;
         let tokenizer_bytes =
             NxmTokenizer::estimated_heap_bytes(data, &mut vocab_end, hdr.vocab_size)?;
-        let req = hdr
-            .estimated_runtime_bytes()
+        if tokenizer_bytes > heap_budget_bytes {
+            return Err(FormatError::HeapBudgetExceeded {
+                required_bytes: tokenizer_bytes,
+                budget_bytes: heap_budget_bytes,
+            });
+        }
+        let runtime_bytes = hdr.estimated_runtime_bytes();
+        let req = runtime_bytes
             .checked_add(tokenizer_bytes)
             .ok_or(FormatError::BudgetExceeded {
                 required_bytes: usize::MAX,
                 budget_bytes,
             })?;
-        if req > budget_bytes {
+        if runtime_bytes > budget_bytes {
             return Err(FormatError::BudgetExceeded {
-                required_bytes: req,
+                required_bytes: runtime_bytes,
                 budget_bytes,
             });
         }
@@ -147,8 +156,10 @@ impl NxmModel {
                 w3,
             });
             kv_cache.push(KvLayerCache {
-                k: vec![0.0f32; hdr.max_seq * kv_dim],
-                v: vec![0.0f32; hdr.max_seq * kv_dim],
+                k: ArenaVec::zeroed(hdr.max_seq * kv_dim)
+                    .map_err(FormatError::ArenaAllocation)?,
+                v: ArenaVec::zeroed(hdr.max_seq * kv_dim)
+                    .map_err(FormatError::ArenaAllocation)?,
             });
         }
 
@@ -168,30 +179,34 @@ impl NxmModel {
 
         // Precompute RoPE cos/sin table [max_seq, head_dim / 2]
         let half_hd = head_dim / 2;
-        let mut rope_cos = Vec::with_capacity(hdr.max_seq * half_hd);
-        let mut rope_sin = Vec::with_capacity(hdr.max_seq * half_hd);
+        let rope_len = hdr.max_seq * half_hd;
+        let mut rope_cos = ArenaVec::zeroed(rope_len).map_err(FormatError::ArenaAllocation)?;
+        let mut rope_sin = ArenaVec::zeroed(rope_len).map_err(FormatError::ArenaAllocation)?;
+        let mut rope_index = 0;
         for pos in 0..hdr.max_seq {
             for j in 0..half_hd {
                 let exp = -((2 * j) as f32) / (head_dim as f32);
                 let freq = powf(hdr.rope_theta, exp);
                 let (s, c) = sin_cos_f32((pos as f32) * freq);
-                rope_cos.push(c);
-                rope_sin.push(s);
+                rope_cos[rope_index] = c;
+                rope_sin[rope_index] = s;
+                rope_index += 1;
             }
         }
 
         Ok(Box::new(Self {
             mem_bytes: req,
-            x: vec![0.0f32; dim],
-            xb: vec![0.0f32; dim],
-            xb2: vec![0.0f32; dim],
-            q: vec![0.0f32; dim],
-            k: vec![0.0f32; kv_dim],
-            v: vec![0.0f32; kv_dim],
-            att: vec![0.0f32; hdr.n_heads * hdr.max_seq],
-            hb: vec![0.0f32; hidden],
-            hb2: vec![0.0f32; hidden],
-            logits: vec![0.0f32; hdr.vocab_size],
+            x: ArenaVec::zeroed(dim).map_err(FormatError::ArenaAllocation)?,
+            xb: ArenaVec::zeroed(dim).map_err(FormatError::ArenaAllocation)?,
+            xb2: ArenaVec::zeroed(dim).map_err(FormatError::ArenaAllocation)?,
+            q: ArenaVec::zeroed(dim).map_err(FormatError::ArenaAllocation)?,
+            k: ArenaVec::zeroed(kv_dim).map_err(FormatError::ArenaAllocation)?,
+            v: ArenaVec::zeroed(kv_dim).map_err(FormatError::ArenaAllocation)?,
+            att: ArenaVec::zeroed(hdr.n_heads * hdr.max_seq)
+                .map_err(FormatError::ArenaAllocation)?,
+            hb: ArenaVec::zeroed(hidden).map_err(FormatError::ArenaAllocation)?,
+            hb2: ArenaVec::zeroed(hidden).map_err(FormatError::ArenaAllocation)?,
+            logits: ArenaVec::zeroed(hdr.vocab_size).map_err(FormatError::ArenaAllocation)?,
             hdr,
             tokenizer,
             tok_emb,
