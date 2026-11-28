@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Create a bootable MBR + FAT32 Raspberry Pi 4 SD card image (`nexos-rpi4-sd.img`).
 
-STATUS: Image structure is verified against NexOS MBR+FAT32 parsers on host & QEMU.
+Generates a standard-compliant FAT32 volume (>= 65,525 data clusters) inside
+a 512 MiB MBR disk image (Partition 1 active, type 0x0C, 1 MiB aligned at LBA 2048).
+
+STATUS: Image structure is verified against FAT32 specification on host & CI.
 Physical Raspberry Pi 4 boot requires copying Raspberry Pi Foundation proprietary
 boot firmware files (`start4.elf`, `fixup4.dat`, `bcm2711-rpi-4-b.dtb`) onto this
 FAT32 boot partition; those proprietary blobs are not redistributed by NexOS.
@@ -18,7 +21,7 @@ README_FIRMWARE = b"""NexOS Raspberry Pi 4 (BCM2711) Boot Partition
 ==============================================
 
 This FAT32 boot partition contains:
-  - kernel8.img  (NexOS AArch64 kernel ELF->flat binary for BCM2711)
+  - kernel8.img  (NexOS AArch64 kernel Image for BCM2711, loaded at 0x80000)
   - config.txt   (arm_64bit=1, enable_uart=1, gpu_mem=16, kernel=kernel8.img)
   - cmdline.txt  (headless UART kernel command line)
 
@@ -43,8 +46,16 @@ def make_fat32_boot_partition(
     sectors_per_cluster = 8  # 4 KiB clusters
     reserved_sectors = 32
     num_fats = 2
-    total_clusters = (num_sectors - reserved_sectors) // sectors_per_cluster
-    fat_size_sectors = ((total_clusters + 2) * 4 + 511) // 512
+    # Compute FAT size and data clusters iteratively so FAT32 >= 65525 clusters holds
+    est_clusters = (num_sectors - reserved_sectors) // sectors_per_cluster
+    fat_size_sectors = ((est_clusters + 2) * 4 + 511) // 512
+    data_sectors = num_sectors - reserved_sectors - num_fats * fat_size_sectors
+    count_of_clusters = data_sectors // sectors_per_cluster
+    if count_of_clusters < 65525:
+        raise ValueError(
+            f"FAT32 requires >= 65525 clusters, got {count_of_clusters} "
+            f"(num_sectors={num_sectors})"
+        )
     root_cluster = 2
 
     bpb = bytearray(512)
@@ -60,20 +71,32 @@ def make_fat32_boot_partition(
     struct.pack_into("<H", bpb, 22, 0)
     struct.pack_into("<H", bpb, 24, 63)
     struct.pack_into("<H", bpb, 26, 255)
+    struct.pack_into("<I", bpb, 28, 2048)  # HiddenSectors
     struct.pack_into("<I", bpb, 32, num_sectors)
     struct.pack_into("<I", bpb, 36, fat_size_sectors)
     struct.pack_into("<H", bpb, 40, 0)
     struct.pack_into("<H", bpb, 42, 0)
     struct.pack_into("<I", bpb, 44, root_cluster)
-    struct.pack_into("<H", bpb, 48, 1)
-    struct.pack_into("<H", bpb, 50, 6)
+    struct.pack_into("<H", bpb, 48, 1)  # FSInfo sector
+    struct.pack_into("<H", bpb, 50, 6)  # Backup boot sector
     bpb[64] = 0x80
     bpb[66] = 0x29
-    struct.pack_into("<I", bpb, 67, 0x20261118)
+    struct.pack_into("<I", bpb, 67, 0x20261128)
     bpb[71:82] = b"NEXOS_BOOT "
     bpb[82:90] = b"FAT32   "
     bpb[510:512] = b"\x55\xAA"
     buf[0:512] = bpb
+    # Backup boot sector at sector 6
+    buf[6 * 512 : 7 * 512] = bpb
+
+    # FSInfo sector at sector 1
+    fsinfo = bytearray(512)
+    struct.pack_into("<I", fsinfo, 0, 0x41615252)
+    struct.pack_into("<I", fsinfo, 484, 0x61417272)
+    struct.pack_into("<I", fsinfo, 488, 0xFFFFFFFF)
+    struct.pack_into("<I", fsinfo, 492, 3)
+    fsinfo[510:512] = b"\x55\xAA"
+    buf[512:1024] = fsinfo
 
     fat_bytes = bytearray(fat_size_sectors * 512)
     struct.pack_into("<I", fat_bytes, 0, 0x0FFFFFF8)
@@ -120,11 +143,11 @@ def build_rpi4_sd_image(kernel8_path: str, config_path: str, out_path: str) -> N
 
     cmdline_bytes = b"console=serial0,115200 nexos.headless=1 root=/dev/mmcblk0p1\n"
 
-    total_sectors = 65536  # 32 MiB SD card image
+    total_sectors = 1048576  # 512 MiB SD card image (>= 65525 FAT32 clusters)
     part_start = 2048
     part_sectors = total_sectors - part_start
-    if len(kernel8_bytes) + 256 * 1024 > part_sectors * 512:
-        raise ValueError("kernel8.img exceeds 32 MiB boot partition size")
+    if len(kernel8_bytes) + 1024 * 1024 > part_sectors * 512:
+        raise ValueError("kernel8.img exceeds 512 MiB boot partition size")
 
     disk = bytearray(total_sectors * 512)
 
@@ -141,7 +164,7 @@ def build_rpi4_sd_image(kernel8_path: str, config_path: str, out_path: str) -> N
     files = [
         (b"KERNEL8 IMG", kernel8_bytes),
         (b"CONFIG  TXT", config_bytes),
-        (b"CMDLINETXT".replace(b"CMDLINETXT", b"CMDLINE TXT"), cmdline_bytes),
+        (b"CMDLINE TXT", cmdline_bytes),
         (b"README  TXT", README_FIRMWARE),
     ]
     fat = make_fat32_boot_partition(part_sectors, files)
