@@ -383,7 +383,12 @@ def main():
             headers=bearer,
             data=json.dumps({"prompt": "?"}).encode(),
         )
-        assert code == 422 and json.loads(body)["error"] == "unsupported_input"
+        if real_model_test:
+            short_chat = json.loads(body)
+            assert code == 200 and short_chat["mode"] == "model_inference"
+            assert short_chat["generated_tokens"] > 0
+        else:
+            assert code == 422 and json.loads(body)["error"] == "unsupported_input"
 
         code, _ = https_req(
             f"{sbase}/api/v1/ai/chat",
