@@ -27,11 +27,11 @@ use crate::sync::Mutex;
 use format::FormatError;
 use model::{InferResult, NxmModel, ABORT_FLAG};
 
-/// Target configurable ceiling for AI runtime on 8 GiB Raspberry Pi 4 (~5 GiB),
-/// dynamically capped to available physical RAM minus system reserve (`128 MiB`) and heap limit.
-pub const DEFAULT_CONFIG_CEILING_BYTES: usize = 5 * 1024 * 1024 * 1024;
+/// AI model budget ceiling. The 64 MiB kernel heap is shared with the whole OS.
+pub const DEFAULT_CONFIG_CEILING_BYTES: usize = 48 * 1024 * 1024;
 const MIN_SYSTEM_RESERVE_BYTES: usize = 128 * 1024 * 1024;
-const HEAP_MAX_BYTES: usize = 64 * 1024 * 1024;
+const AI_HEAP_RESERVE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PROMPT_BYTES: usize = 4096;
 
 struct AiCoreState {
     initialized: bool,
@@ -79,10 +79,12 @@ static AI_READY: AtomicBool = AtomicBool::new(false);
 
 pub fn effective_budget_bytes(configured_ceiling: usize) -> usize {
     let ps = phys::stats();
-    let total_ram = ps.total_frames.saturating_mul(phys::PAGE_SIZE);
-    let phys_cap = total_ram.saturating_sub(MIN_SYSTEM_RESERVE_BYTES);
+    let phys_cap = ps
+        .free_frames
+        .saturating_mul(phys::PAGE_SIZE)
+        .saturating_sub(MIN_SYSTEM_RESERVE_BYTES);
     let hs = heap::stats();
-    let heap_cap = HEAP_MAX_BYTES.saturating_sub(hs.used_bytes + 4 * 1024 * 1024);
+    let heap_cap = hs.free_bytes.saturating_sub(AI_HEAP_RESERVE_BYTES);
     configured_ceiling.min(phys_cap).min(heap_cap)
 }
 
@@ -101,6 +103,35 @@ pub fn init() {
             return;
         }
     }
+    if let Err(e) = crate::memory::ai_arena::init(
+        crate::memory::ai_arena::DEFAULT_AI_LIMIT_BYTES,
+    ) {
+        klog!(LogLevel::Error, "ai", "AI memory arena initialization failed: {:?}", e);
+        return;
+    }
+    if let Err(e) = crate::memory::ai_arena::self_test() {
+        klog!(LogLevel::Error, "ai", "AI memory arena self-test failed: {:?}", e);
+        return;
+    }
+    klog!(
+        LogLevel::Info,
+        "ai",
+        "Dedicated AI arena self-test passed (limit={} MiB, alignment/zeroing/free/limit-saturation verified; model tensors still use the bounded kernel-heap path)",
+        crate::memory::ai_arena::DEFAULT_AI_LIMIT_BYTES / (1024 * 1024)
+    );
+
+    #[cfg(feature = "ai-arena-memory-stress")]
+    {
+        if let Err(e) = crate::memory::ai_arena::stress_test() {
+            klog!(LogLevel::Error, "ai", "AI arena physical saturation test failed: {:?}", e);
+            return;
+        }
+        klog!(
+            LogLevel::Info,
+            "ai",
+            "AI arena physical saturation and rollback self-test passed (system reserve=max(128 MiB, 25% usable RAM))"
+        );
+    }
 
     {
         let mut st = AI_STATE.lock();
@@ -109,11 +140,27 @@ pub fn init() {
     }
     AI_READY.store(true, Ordering::Release);
 
-    // Auto-load /disk/MODEL.NXM if present on persistent storage
-    if vfs::is_disk_mounted() && vfs::read_file("/disk/MODEL.NXM").is_ok() {
-        match load_from_vfs("/disk/MODEL.NXM") {
-            Ok(msg) => klog!(LogLevel::Info, "ai", "Auto-loaded model: {}", msg),
-            Err(e) => klog!(LogLevel::Warn, "ai", "Auto-load /disk/MODEL.NXM skipped: {}", e),
+    // Stat first so boot does not copy the whole model just to check whether it exists.
+    if vfs::is_disk_mounted() {
+        match vfs::stat("/disk/MODEL.NXM") {
+            Ok(entry) if !entry.is_dir => match load_from_vfs("/disk/MODEL.NXM") {
+                Ok(msg) => klog!(LogLevel::Info, "ai", "Auto-loaded model: {}", msg),
+                Err(e) => {
+                    klog!(LogLevel::Warn, "ai", "Auto-load /disk/MODEL.NXM skipped: {}", e)
+                }
+            },
+            Ok(_) => klog!(
+                LogLevel::Warn,
+                "ai",
+                "Auto-load /disk/MODEL.NXM skipped: path is a directory"
+            ),
+            Err(vfs::VfsError::NotFound) => {}
+            Err(e) => klog!(
+                LogLevel::Warn,
+                "ai",
+                "Cannot inspect /disk/MODEL.NXM: {:?}",
+                e
+            ),
         }
     }
 
@@ -175,7 +222,17 @@ pub fn status() -> AiStatus {
 
 #[inline(never)]
 pub fn load_from_vfs(path: &str) -> Result<String, String> {
-    let bytes = vfs::read_file(path).map_err(|e| format!("VFS read '{}': {:?}", path, e))?;
+    let staging_budget = {
+        let st = AI_STATE.lock();
+        effective_budget_bytes(st.configured_ceiling_bytes)
+    };
+    let bytes = vfs::read_file_limited(path, staging_budget).map_err(|e| match e {
+        vfs::VfsError::FileTooLarge => format!(
+            "Model file exceeds available AI staging budget of {} KiB",
+            staging_budget / 1024
+        ),
+        other => format!("VFS read '{}': {:?}", path, other),
+    })?;
     let budget = {
         let st = AI_STATE.lock();
         effective_budget_bytes(st.configured_ceiling_bytes)
@@ -234,6 +291,9 @@ pub fn infer(
     temp_x100: u32,
     top_k: usize,
 ) -> Result<InferResult, &'static str> {
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err("Prompt exceeds 4096 bytes");
+    }
     let mut st = AI_STATE.lock();
     let mdl = st.model.as_mut().ok_or("No .nxm model loaded")?;
     let res = mdl.generate(prompt, max_tokens.clamp(1, 64), temp_x100, top_k, |_| {});

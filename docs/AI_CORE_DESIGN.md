@@ -25,12 +25,19 @@
 
 ## 3. Gouvernance Mémoire & Supervision (`ai_core/mod.rs`)
 
-- **Plafond configurable** : **`DEFAULT_CONFIG_CEILING_BYTES = 5 GiB`** sur Raspberry Pi 4 (8 Go RAM), dynamiquement borné par `effective_budget_bytes()` selon la RAM physique disponible (`phys::stats()` moins `MIN_SYSTEM_RESERVE_BYTES = 128 MiB`) et le plafond du tas noyau (`HEAP_MAX_BYTES = 64 MiB`).
+- **Budget effectif** : plafonné à **48 Mio** par défaut, puis borné à la mémoire physique libre (réserve système de 128 Mio) et à l'espace libre du heap noyau moins une réserve de 16 Mio. Le heap global reste limité à 64 Mio et est partagé avec tous les services : les 8 Gio du Pi 4 ne sont pas directement disponibles aux vecteurs du moteur.
 - **Zéro swap sur carte SD** : vérification stricte `required_bytes <= active_budget_bytes` avant toute allocation de tenseurs.
+- **Admission avant lecture** : la taille du fichier modèle est vérifiée avec `stat` avant son chargement temporaire en RAM. Le calcul du budget inclut les buffers d'inférence, le cache KV et la mémoire du tokenizer.
 - **Démon supervisé** : enregistré sous le nom `ai-core` dans `kernel/services.rs` (priorité `135`, politique `RestartPolicy::Always`).
+
+### Arène physique dédiée (`memory/ai_arena.rs`)
+
+- L'allocateur physique maintient des bitmaps séparés pour disponibilité, allocation et propriété AI. Les chemins de libération noyau et AI sont distincts : `free_frame` refuse les cadres AI, et `free_ai_frame` refuse les cadres noyau, réservés, hors RAM, non alloués ou déjà libérés.
+- L'arène utilise une plage virtuelle EL1 propre (`0x0000_3000_0000_0000`), réserve les cadres physiques au fur et à mesure, les mappe sans remplacer une traduction existante, et préserve `max(128 Mio, 25 % des cadres RAM détectés)`, plus une marge de 17 Mio pour les tables de pages du mapping 4 Kio.
+- La limite virtuelle est configurable jusqu'à 8 Gio (5 Gio par défaut). Le plafond du heap noyau reste 64 Mio. Les allocations de l'arène sont alignées, initialisées à zéro, libérables et les pages libres en fin d'arène peuvent être désallouées.
+- **Limite actuelle** : les poids, caches et tenseurs de `NxmModel` utilisent encore le chemin borné sur le heap noyau. L'arène est initialisée et soumise à un autotest de démarrage, mais n'est pas encore l'allocateur du moteur d'inférence. Sa compilation et ses tests QEMU doivent être vérifiés avant de considérer cette étape validée.
 
 ## 4. Mesures Vérifiées (QEMU `virt`, Cortex-A72)
 
-- Modèle vérifié `/disk/MODEL.NXM` (`103 262 B`, `dim=64`, `hidden=128`, `2` couches, `4` têtes, `vocab=64`, `Q8_0`) :
-  - Empreinte RAM d'exécution : **`168 KiB`** (pour un budget actif sous QEMU de `61 025 KiB`).
-  - Débit mesuré par `CNTPCT_EL0` sous émulation TCG : **`429.05 – 488.35 tok/s`** (`13` tokens générés en `~26.6 – 30.3 ms`).
+- Modèle de validation `/disk/MODEL.NXM` (`103 262 B`, `dim=64`, `hidden=128`, `2` couches, `4` têtes, `vocab=64`, `Q8_0`) :
+  - La mesure précédente de **`168 KiB`** et le débit **`429.05 – 488.35 tok/s`** sont des références QEMU antérieures à l'ajout du comptage mémoire complet du tokenizer et des buffers ; elles doivent être remesurées après compilation.

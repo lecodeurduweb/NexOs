@@ -52,6 +52,7 @@ pub enum VfsError {
     NotFound,
     AlreadyExists,
     InvalidPath,
+    FileTooLarge,
     NotMounted,
     NotEmpty,
     IsDirectory,
@@ -346,6 +347,39 @@ pub fn read_file(path: &str) -> Result<Vec<u8>, VfsError> {
     if let Some(rel_raw) = path.strip_prefix("/disk/") {
         let rel = normalize_rel(rel_raw)?;
         let fs = vfs.disk_fs.as_mut().ok_or(VfsError::NotMounted)?;
+        return Ok(fs.read_file(&rel)?);
+    }
+    Err(VfsError::InvalidPath)
+}
+
+pub fn read_file_limited(path: &str, max_bytes: usize) -> Result<Vec<u8>, VfsError> {
+    let mut vfs = VFS.lock();
+    if let Some(rel_raw) = path.strip_prefix("/ram/") {
+        let rel = normalize_rel(rel_raw)?;
+        let node = vfs.ram_files.get(&rel).ok_or(VfsError::NotFound)?;
+        if node.data.len() > max_bytes {
+            return Err(VfsError::FileTooLarge);
+        }
+        return Ok(node.data.clone());
+    }
+    if let Some(rel_raw) = path.strip_prefix("/disk/") {
+        let rel = normalize_rel(rel_raw)?;
+        let (parent, leaf) = match rel.rsplit_once('/') {
+            Some((p, l)) => (p, l),
+            None => ("", rel.as_str()),
+        };
+        let fs = vfs.disk_fs.as_mut().ok_or(VfsError::NotMounted)?;
+        let entry = fs
+            .list_dir(parent)?
+            .into_iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(leaf))
+            .ok_or(VfsError::NotFound)?;
+        if entry.is_dir {
+            return Err(VfsError::IsDirectory);
+        }
+        if entry.size as usize > max_bytes {
+            return Err(VfsError::FileTooLarge);
+        }
         return Ok(fs.read_file(&rel)?);
     }
     Err(VfsError::InvalidPath)

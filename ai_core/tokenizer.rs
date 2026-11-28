@@ -25,6 +25,47 @@ pub struct NxmTokenizer {
 }
 
 impl NxmTokenizer {
+    pub fn estimated_heap_bytes(
+        data: &[u8],
+        off: &mut usize,
+        vocab_size: usize,
+    ) -> Result<usize, FormatError> {
+        let entry_bytes = core::mem::size_of::<VocabEntry>()
+            .checked_mul(vocab_size)
+            .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
+        let mut bytes = entry_bytes
+            .checked_add(256 * core::mem::size_of::<Option<usize>>())
+            .and_then(|n| n.checked_add(128))
+            .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
+
+        for _ in 0..vocab_size {
+            let header_end = off
+                .checked_add(6)
+                .ok_or(FormatError::InvalidHyperparams("tokenizer offset overflow"))?;
+            let header = data.get(*off..header_end).ok_or(FormatError::TruncatedData)?;
+            let score = f32::from_le_bytes(header[..4].try_into().unwrap());
+            if !score.is_finite() {
+                return Err(FormatError::InvalidHyperparams("token score must be finite"));
+            }
+            let text_len = u16::from_le_bytes(header[4..6].try_into().unwrap()) as usize;
+            let text_end = header_end
+                .checked_add(text_len)
+                .ok_or(FormatError::InvalidHyperparams("tokenizer offset overflow"))?;
+            data.get(header_end..text_end)
+                .ok_or(FormatError::TruncatedData)?;
+
+            let token_bytes = text_len
+                .checked_mul(4)
+                .and_then(|n| n.checked_add(128))
+                .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
+            bytes = bytes
+                .checked_add(token_bytes)
+                .ok_or(FormatError::InvalidHyperparams("tokenizer size overflow"))?;
+            *off = text_end;
+        }
+        Ok(bytes)
+    }
+
     #[inline(never)]
     pub fn parse(data: &[u8], off: &mut usize, vocab_size: usize) -> Result<Self, FormatError> {
         let mut vocab = Vec::with_capacity(vocab_size);
@@ -73,13 +114,22 @@ impl NxmTokenizer {
     /// Encode UTF-8 text into token IDs using longest-match over `.nxm` vocabulary
     /// (with byte fallback). Special tokens 0..3 are never matched from prompt text.
     pub fn encode(&self, prompt: &str, add_bos: bool) -> Vec<usize> {
-        let mut ids = Vec::new();
-        if add_bos && self.vocab.len() > TOKEN_BOS {
+        self.encode_limited(prompt, add_bos, usize::MAX)
+    }
+
+    pub fn encode_limited(
+        &self,
+        prompt: &str,
+        add_bos: bool,
+        max_tokens: usize,
+    ) -> Vec<usize> {
+        let mut ids = Vec::with_capacity(max_tokens.min(prompt.len().saturating_add(1)));
+        if add_bos && self.vocab.len() > TOKEN_BOS && ids.len() < max_tokens {
             ids.push(TOKEN_BOS);
         }
         let bytes = prompt.as_bytes();
         let mut pos = 0usize;
-        while pos < bytes.len() {
+        while pos < bytes.len() && ids.len() < max_tokens {
             let mut best_id: Option<usize> = None;
             let mut best_len = 0usize;
             let mut best_score = f32::NEG_INFINITY;

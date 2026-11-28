@@ -92,7 +92,16 @@ impl NxmModel {
     #[inline(never)]
     pub fn from_bytes(data: &[u8], budget_bytes: usize) -> Result<Box<Self>, FormatError> {
         let hdr = NxmHeader::parse(data)?;
-        let req = hdr.estimated_runtime_bytes();
+        let mut vocab_end = 64usize;
+        let tokenizer_bytes =
+            NxmTokenizer::estimated_heap_bytes(data, &mut vocab_end, hdr.vocab_size)?;
+        let req = hdr
+            .estimated_runtime_bytes()
+            .checked_add(tokenizer_bytes)
+            .ok_or(FormatError::BudgetExceeded {
+                required_bytes: usize::MAX,
+                budget_bytes,
+            })?;
         if req > budget_bytes {
             return Err(FormatError::BudgetExceeded {
                 required_bytes: req,
@@ -102,6 +111,9 @@ impl NxmModel {
 
         let mut off = 64usize;
         let tokenizer = NxmTokenizer::parse(data, &mut off, hdr.vocab_size)?;
+        if off != vocab_end {
+            return Err(FormatError::TruncatedData);
+        }
 
         let dim = hdr.dim;
         let kv_dim = hdr.kv_dim();
@@ -150,6 +162,9 @@ impl NxmModel {
                 NxmHeader::q8_matrix_bytes(hdr.vocab_size, dim),
             )?)
         };
+        if off != data.len() {
+            return Err(FormatError::InvalidHyperparams("unexpected trailing model data"));
+        }
 
         // Precompute RoPE cos/sin table [max_seq, head_dim / 2]
         let half_hd = head_dim / 2;
@@ -316,15 +331,23 @@ impl NxmModel {
 
         // Temperature + Top-K sampling
         let temp = (temp_x100 as f32) / 100.0;
-        let k = top_k.min(self.logits.len()).max(1);
-        let mut pairs: Vec<(usize, f32)> = self
-            .logits
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (i, v / temp))
-            .collect();
-        pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
-        pairs.truncate(k);
+        let k = top_k.min(self.logits.len()).min(64).max(1);
+        let mut pairs: Vec<(usize, f32)> = Vec::with_capacity(k);
+        for (i, &logit) in self.logits.iter().enumerate() {
+            let value = logit / temp;
+            let insert_at = pairs
+                .iter()
+                .position(|candidate| value > candidate.1)
+                .unwrap_or(pairs.len());
+            if insert_at < k {
+                pairs.insert(insert_at, (i, value));
+                if pairs.len() > k {
+                    pairs.pop();
+                }
+            } else if pairs.len() < k {
+                pairs.push((i, value));
+            }
+        }
 
         let mut probs: Vec<f32> = pairs.iter().map(|p| p.1).collect();
         softmax(&mut probs);
@@ -355,8 +378,13 @@ impl NxmModel {
         ABORT_FLAG.store(false, Ordering::Release);
         self.clear_kv_cache();
 
-        let prompt_ids = self.tokenizer.encode(prompt, true);
-        let prompt_len = prompt_ids.len().max(1);
+        let prompt_limit = self
+            .hdr
+            .max_seq
+            .saturating_sub(max_tokens.min(self.hdr.max_seq))
+            .max(1);
+        let prompt_ids = self.tokenizer.encode_limited(prompt, true, prompt_limit);
+        let prompt_len = prompt_ids.len();
         let freq = timer::read_cntfrq().max(1);
         let t0 = timer::read_cntpct();
 

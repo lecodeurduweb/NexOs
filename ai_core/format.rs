@@ -146,14 +146,14 @@ impl NxmHeader {
             return Err(FormatError::InvalidHyperparams("max_seq out of range"));
         }
 
+        let actual_payload = &data[NXM_HEADER_SIZE..];
+        if (actual_payload.len() as u64) < payload_len {
+            return Err(FormatError::TruncatedData);
+        }
+        if actual_payload.len() as u64 != payload_len {
+            return Err(FormatError::InvalidHyperparams("payload length mismatch"));
+        }
         if (flags & FLAG_CRC32_INTEGRITY) != 0 {
-            let actual_payload = &data[NXM_HEADER_SIZE..];
-            if (actual_payload.len() as u64) < payload_len {
-                return Err(FormatError::TruncatedData);
-            }
-            if (actual_payload.len() as u64) != payload_len {
-                return Err(FormatError::InvalidHyperparams("payload length mismatch"));
-            }
             let actual_crc = crate::security::sha256::crc32(actual_payload);
             if actual_crc != payload_crc32 {
                 return Err(FormatError::IntegrityMismatch {
@@ -208,11 +208,17 @@ impl NxmHeader {
         let cls_bytes = if tied { 0 } else { emb_bytes };
         let kv_cache_bytes = self.n_layers * 2 * self.max_seq * kv_dim * 4;
         let rope_bytes = self.max_seq * (self.head_dim() / 2) * 8;
+        let scratch_elements = self.dim * 4
+            + kv_dim * 2
+            + self.n_heads * self.max_seq
+            + self.hidden_dim * 2
+            + self.vocab_size;
         emb_bytes
             + cls_bytes
             + self.n_layers * (per_layer_q8 + per_layer_f32)
-            + self.dim * 4
             + kv_cache_bytes
             + rope_bytes
+            + scratch_elements * 4
+            + 32 * 1024
     }
 }

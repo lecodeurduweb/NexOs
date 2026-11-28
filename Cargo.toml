@@ -15,6 +15,7 @@ bench = false
 default = ["board-qemu-virt"]
 board-qemu-virt = []
 board-rpi4 = []
+ai-arena-memory-stress = []
 
 [profile.dev]
 panic = "abort"
