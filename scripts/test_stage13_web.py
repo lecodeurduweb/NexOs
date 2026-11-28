@@ -423,7 +423,20 @@ def main():
         code, body = https_req(f"{sbase}/api/v1/ai/infer?prompt=nexos%20status", method="POST", headers=bearer)
         assert code == 200
         ai_inf = json.loads(body)
-        assert "arm64 neon q8 inference engine active" in ai_inf["output"]
+        if real_model_test:
+            assert ai_inf["output"].strip()
+            print(
+                "[REAL MODEL INFER] "
+                + json.dumps(
+                    {
+                        "output": ai_inf["output"],
+                        "elapsed_ms": ai_inf.get("elapsed_ms"),
+                    },
+                    ensure_ascii=True,
+                )
+            )
+        else:
+            assert "arm64 neon q8 inference engine active" in ai_inf["output"]
 
         code, body = https_req(f"{sbase}/api/v1/ai/bench", method="POST", headers=bearer)
         assert code == 200
