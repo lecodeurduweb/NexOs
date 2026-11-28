@@ -61,10 +61,6 @@ print("RPi4 SD MBR + FAT32 layout verified (KERNEL8.IMG, CONFIG.TXT, CMDLINE.TXT
         """python3 -c '
 import json, os, struct, subprocess, tempfile
 with tempfile.TemporaryDirectory() as td:
-run_step(
-    "2c. Test NXM v1/v2 Packing, BPE Metadata, and QKV Bias Validation",
-    "python3 tests/test_nxm_converter.py",
-) as td:
     jp = os.path.join(td, "mini.json")
     np_out = os.path.join(td, "mini.nxm")
     spec = {
@@ -96,6 +92,10 @@ run_step(
     assert json.loads(vout2)["crc32_verified"] is True
 print("convert_to_nxm.py (JSON + llama2.c + CRC-32 --verify) passed!")
 '""",
+    )
+    run_step(
+        "2c. Test NXM v1/v2 Packing, BPE Metadata, and QKV Bias Validation",
+        "PYTHONPATH=. python3 tests/test_nxm_converter.py",
     )
     run_step(
         "3. Stage 1-10 & 12-14 UART Boot, CSPRNG, MMU, Sched, EL0, VFS/FAT32, CORRUPT.NXM, RBAC, Watchdog",
