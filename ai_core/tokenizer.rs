@@ -595,7 +595,8 @@ impl NxmTokenizer {
         }
         let available = max_tokens.saturating_sub(ids.len());
         if encoded.len() > available {
-            ids.extend(encoded.into_iter().skip(encoded.len() - available));
+            let skip = encoded.len() - available;
+            ids.extend(encoded.into_iter().skip(skip));
         } else {
             ids.extend(encoded);
         }

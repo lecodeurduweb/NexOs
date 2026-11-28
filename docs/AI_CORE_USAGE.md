@@ -1,6 +1,6 @@
 # NexOS AI Core — Guide d'Utilisation (`docs/AI_CORE_USAGE.md`)
 
-## 1. Générer & Embarquer un Modèle `.nxm` v1
+## 1. Générer & Embarquer un Modèle `.nxm`
 
 Le générateur hors-ligne `scripts/mk_test_model.py` produit un petit modèle **synthétique** `.nxm` v1 quantifié `Q8_0`, uniquement destiné aux tests du pipeline. Il ne contient pas les poids d'un modèle pré-entraîné et ne démontre pas la qualité de réponses utiles :
 
@@ -17,7 +17,9 @@ Le heap noyau reste plafonné à 64 Mio. Les poids, le cache KV et les buffers d
 Le chargeur lit et parse le fichier par blocs FAT32, met à jour le CRC-32 au fil de l'eau et place les tenseurs directement dans l'arène : il ne conserve pas de copie complète du modèle, ni dans le heap ni dans l'arène. Le tokenizer reste sur le heap et son estimation mémoire est vérifiée avant sa construction.
 Les prompts d'inférence sont limités à 4 096 octets, et le contexte d'entrée est tronqué pour réserver la place aux tokens de sortie demandés (64 au maximum).
 
-Pour convertir hors-ligne un modèle pris en charge, utiliser `scripts/convert_to_nxm.py`. Le support est restreint à GGUF v2/v3 de type `llama` avec tenseurs F32, F16 ou Q8_0. Le format runtime est Q8_0 ; Q4 n'est pas pris en charge. La conversion nécessite de la mémoire hôte proportionnelle aux poids et ne se déroule pas dans NexOS.
+Pour convertir hors-ligne un modèle, utiliser `scripts/convert_to_nxm.py`. Le chemin v1 conserve le support Llama/SentencePiece ; un chemin expérimental v2 cible Qwen2/GPT-2 BPE avec merges GGUF, IDs spéciaux, epsilon RMSNorm et biais Q/K/V. Les modèles Qwen ne sont pas encore validés de bout en bout avec de vrais poids. Le convertisseur matérialise les tenseurs en mémoire hôte ; la conversion d'un modèle de plusieurs centaines de millions de paramètres peut nécessiter plusieurs Gio et n'est donc pas adaptée à une conversion sur le Pi 4. Le runtime NexOS reste Q8_0 ; Q4 n'est pas pris en charge.
+
+Le format v2 ne signifie pas qu'un tokenizer est entièrement compatible : son pré-traitement Unicode n'a pas encore été comparé aux sorties officielles du tokenizer du modèle. Ne déployez pas un modèle conversationnel v2 avant d'avoir vérifié les IDs produits, la génération et les sorties réelles avec ce modèle.
 
 ## 2. Utilisation depuis le Shell EL0 (`nexos#`, via `SYS_AI_CMD = 29`)
 
@@ -55,6 +57,7 @@ Tous les appels nécessitent une authentification valide (`Basic` ou `Bearer <to
     https://127.0.0.1:18443/api/v1/ai/chat
   ```
   La réponse contient un `conversation_id` à renvoyer dans les tours suivants. L'historique est volatil et borné ; sans modèle chargé, l'API retourne `503 model_unavailable`.
+  Si le modèle chargé annonce les marqueurs ChatML, NexOS construit le prompt avec les rôles system/user/assistant. Sinon, il garde le format textuel historique. Le formatage seul ne garantit pas une bonne conversation.
 - **Benchmark NEON Q8_0 (`POST`)** :
   ```bash
   curl -k -X POST -H "Authorization: Bearer $TOKEN" https://127.0.0.1:18443/api/v1/ai/bench
