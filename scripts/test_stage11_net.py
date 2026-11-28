@@ -15,10 +15,16 @@ TAP_IF = "nexostap0"
 HOST_IP = "10.77.0.1"
 VM_IP = "10.77.0.2"
 PCAP_PATH = "build/stage11_tap.pcap"
+SUDO_PREFIX = ""
 
 
 def run_cmd(cmd, check=True):
     return subprocess.run(cmd, shell=True, check=check, capture_output=True, text=True)
+
+
+def run_net_cmd(cmd, check=True):
+    full_cmd = f"{SUDO_PREFIX}{cmd}" if SUDO_PREFIX else cmd
+    return run_cmd(full_cmd, check=check)
 
 
 def start_dns_server(stop_event, stats):
@@ -118,6 +124,7 @@ def inspect_pcap(path):
 
 
 def main():
+    global SUDO_PREFIX
     os.makedirs("build", exist_ok=True)
     if os.path.exists(PCAP_PATH):
         os.remove(PCAP_PATH)
@@ -126,19 +133,24 @@ def main():
     run_cmd(f"ip tuntap del dev {TAP_IF} mode tap 2>/dev/null || true", check=False)
     tap_result = run_cmd(f"ip tuntap add dev {TAP_IF} mode tap", check=False)
     if tap_result.returncode != 0:
-        detail = (tap_result.stderr or tap_result.stdout).strip()
-        print(
-            "[SKIP] Stage 11 TAP verification is blocked: the environment "
-            "does not permit creating a TAP interface."
-        )
-        if detail:
-            print(f"[SKIP] host response: {detail}")
-        print("[SKIP] QEMU VirtIO-Net, DHCP, IPv4/IPv6, UDP/DNS/TCP and TLS "
-              "remain verified in their in-kernel/host-forward tests.")
-        return
-    run_cmd(f"ip link set dev {TAP_IF} address 02:77:00:00:00:01")
-    run_cmd(f"ip addr add {HOST_IP}/24 dev {TAP_IF}")
-    run_cmd(f"ip link set {TAP_IF} up")
+        sudo_tap = run_cmd(f"sudo -n ip tuntap add dev {TAP_IF} mode tap", check=False)
+        if sudo_tap.returncode == 0:
+            SUDO_PREFIX = "sudo -n "
+            tap_result = sudo_tap
+        else:
+            detail = (tap_result.stderr or tap_result.stdout or sudo_tap.stderr or sudo_tap.stdout).strip()
+            print(
+                "[SKIP] Stage 11 TAP verification is blocked: the environment "
+                "does not permit creating a TAP interface (even with sudo -n)."
+            )
+            if detail:
+                print(f"[SKIP] host response: {detail}")
+            print("[SKIP] QEMU VirtIO-Net, DHCP, IPv4/IPv6, UDP/DNS/TCP and TLS "
+                  "remain verified in their in-kernel/host-forward tests.")
+            return
+    run_net_cmd(f"ip link set dev {TAP_IF} address 02:77:00:00:00:01")
+    run_net_cmd(f"ip addr add {HOST_IP}/24 dev {TAP_IF}")
+    run_net_cmd(f"ip link set {TAP_IF} up")
 
     stop_dns = threading.Event()
     dns_stats = {"dns_queries": 0}
@@ -162,6 +174,8 @@ def main():
         "-device", "virtio-blk-device,drive=hd0",
         "-kernel", "build/qemu_virt/nexos-qemu.bin",
     ]
+    if SUDO_PREFIX:
+        qemu_cmd = ["sudo", "-n"] + qemu_cmd
     proc = subprocess.Popen(qemu_cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
     os.close(slave)
 
@@ -235,7 +249,7 @@ def main():
         except subprocess.TimeoutExpired:
             proc.kill()
         os.close(master)
-        run_cmd(f"ip tuntap del dev {TAP_IF} mode tap 2>/dev/null || true", check=False)
+        run_net_cmd(f"ip tuntap del dev {TAP_IF} mode tap 2>/dev/null || true", check=False)
 
     pcap_counts = inspect_pcap(PCAP_PATH)
     print(f"\n=== [PCAP SUMMARY: {PCAP_PATH}] ===")
