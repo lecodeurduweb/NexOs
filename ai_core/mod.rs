@@ -30,7 +30,7 @@ use model::{InferResult, NxmModel, ABORT_FLAG};
 /// AI model budget ceiling. The 64 MiB kernel heap is shared with the whole OS.
 pub const DEFAULT_CONFIG_CEILING_BYTES: usize = 48 * 1024 * 1024;
 const MIN_SYSTEM_RESERVE_BYTES: usize = 128 * 1024 * 1024;
-const AI_HEAP_RESERVE_BYTES: usize = 16 * 1024 * 1024;
+const AI_HEAP_RESERVE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROMPT_BYTES: usize = 4096;
 
 struct AiCoreState {
