@@ -91,7 +91,9 @@ jobs:
             test -s build/rpi4/kernel8.img
             test -s build/rpi4/nexos-rpi4.elf
             test -s build/rpi4/config.txt
-            python3 scripts/verify_rpi4_sd.py build/rpi4/nexos-rpi4-sd.img
+            test -s build/rpi4/nexos-rpi4-sd.img
+            python3 scripts/verify_rpi4_sd.py --self-test
+            python3 scripts/verify_rpi4_sd.py build/rpi4/nexos-rpi4-sd.img build/rpi4/kernel8.img
             sha256sum build/rpi4/nexos-rpi4-sd.img build/rpi4/kernel8.img | tee logs/rpi4-sha256.log
             echo "RPi4 artifacts & SD image: PASS (Physical board boot: NOT TESTED ON HARDWARE)"
           } 2>&1 | tee logs/rpi4-artifacts.log
@@ -107,8 +109,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: nexos-ci-${{ github.run_id }}
-          if-no-files-found: warn
+          if-no-files-found: error
           path: |
             logs/
-            build/
+            build/rpi4/nexos-rpi4-sd.img
+            build/rpi4/kernel8.img
             target/aarch64-unknown-none/release/nexos-kernel
