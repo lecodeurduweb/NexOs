@@ -10,7 +10,7 @@
 | Allocateur physique (`memory/phys.rs`) | ≤ 4 Mio | **96 Kio** pour 1 Gio RAM (`768 Kio` pour 8 Gio) | *NON TESTÉ SUR MATÉRIEL* | Trois bitmaps dynamiques : disponibilité, allocation et propriété AI |
 | Heap noyau (`memory/heap.rs`) | ≤ 64 Mio | **413–426 Kio utilisés / 3 276–3 354 Kio mappés** (plafond 64 Mio) | *NON TESTÉ SUR MATÉRIEL* | Inclut les buffers TLS/VFS et le tokenizer AI |
 | Userspace EL0 (`init.bin` + piles noyau tâches) | ≤ 512 Mio | `12 288 B` `init.bin` (`0` seg `RWE`), ~350 Kio total | *NON TESTÉ SUR MATÉRIEL* | Libération auto via `reap_exited()` |
-| NexOS AI Core (`ai_core/`) | 5 Gio virtuels par défaut (plafond d'arène ; RAM réelle détectée) | **À revalider** après intégration streamée | *NON TESTÉ SUR MATÉRIEL* | Lecteur séquentiel FAT32 vers tenseurs d'arène ; tokenizer sur heap. Réserve physique `max(128 Mio, 25 % RAM)` + 17 Mio pour les tables de pages ; pas de copie complète temporaire du modèle |
+| NexOS AI Core (`ai_core/`) | 5 Gio virtuels par défaut (plafond d'arène ; RAM réelle détectée) | **CI ARM64/QEMU + saturation passées** sur `4fdf6bf` | *NON TESTÉ SUR MATÉRIEL* | Lecteur séquentiel FAT32 vers tenseurs d'arène ; tokenizer sur heap. Réserve physique `max(128 Mio, 25 % RAM)` + 17 Mio pour les tables de pages ; pas de copie complète temporaire du modèle |
 | Marge libre système | ≥ ~1,8 Gio | **1 018 Mio libres** sur `1 024 Mio` | *NON TESTÉ SUR MATÉRIEL* | Régions réservées DTB respectées |
 
 ## 2. Journal des Mesures Réelles Vérifiées (`tests/run_all.py`)

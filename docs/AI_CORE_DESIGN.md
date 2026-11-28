@@ -35,7 +35,7 @@
 - L'allocateur physique maintient des bitmaps séparés pour disponibilité, allocation et propriété AI. Les chemins de libération noyau et AI sont distincts : `free_frame` refuse les cadres AI, et `free_ai_frame` refuse les cadres noyau, réservés, hors RAM, non alloués ou déjà libérés.
 - L'arène utilise une plage virtuelle EL1 propre (`0x0000_3000_0000_0000`), réserve les cadres physiques au fur et à mesure, les mappe sans remplacer une traduction existante, et préserve `max(128 Mio, 25 % des cadres RAM détectés)`, plus une marge de 17 Mio pour les tables de pages du mapping 4 Kio.
 - La limite virtuelle est configurable jusqu'à 8 Gio (5 Gio par défaut). Le plafond du heap noyau reste 64 Mio. Les allocations de l'arène sont alignées, initialisées à zéro, libérables et les pages libres en fin d'arène peuvent être désallouées.
-- **Limite actuelle** : la CI QEMU et la compilation ARM64 doivent être relancées après l'intégration streamée. Les poids pré-entraînés représentatifs, la qualité des réponses et les essais sur Pi 4 physique restent à valider.
+- **Validation / limites** : CI ARM64, suite QEMU, test de saturation physique simulée sous QEMU et build de l'image Pi 4 passent sur `4fdf6bf`. Le modèle QEMU reste synthétique ; les poids pré-entraînés représentatifs, la qualité des réponses et les essais sur Pi 4 physique restent à valider.
 
 ## 4. Mesures Vérifiées (QEMU `virt`, Cortex-A72)
 
