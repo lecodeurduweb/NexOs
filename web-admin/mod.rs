@@ -326,6 +326,36 @@ fn extract_json_str(body_str: &str, key: &str) -> Option<String> {
     None
 }
 
+fn extract_json_uint(body_str: &str, key: &str) -> Result<Option<u64>, ()> {
+    let needle = format!("\"{}\"", key);
+    let Some(idx) = body_str.find(&needle) else {
+        return Ok(None);
+    };
+    let rest = &body_str[idx + needle.len()..];
+    let Some(colon) = rest.find(':') else {
+        return Err(());
+    };
+    let after = rest[colon + 1..].trim_start();
+    let (value, suffix) = if let Some(quoted) = after.strip_prefix('"') {
+        let Some(end) = quoted.find('"') else {
+            return Err(());
+        };
+        (&quoted[..end], &quoted[end + 1..])
+    } else {
+        let end = after
+            .find(|ch: char| !ch.is_ascii_digit())
+            .unwrap_or(after.len());
+        (&after[..end], &after[end..])
+    };
+    if value.is_empty()
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+        || !matches!(suffix.trim_start().chars().next(), Some(',') | Some('}'))
+    {
+        return Err(());
+    }
+    value.parse::<u64>().map(Some).map_err(|_| ())
+}
+
 fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<u8> {
     let mut lines = hdr_str.split("\r\n");
     let request_line = lines.next().unwrap_or("");
@@ -1059,14 +1089,74 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
                     b"{\"error\":\"invalid_prompt\"}\n",
                 );
             }
-            let observation = crate::ai_core::agents::diagnose(&prompt);
-            let body = format!(
-                "{{\"mode\":\"deterministic_diagnostic\",\"agent\":\"{}\",\"observation\":\"{}\",\"prompt\":\"{}\",\"llm_required_for_natural_language\":true}}\n",
-                json_escape(observation.agent),
-                json_escape(&observation.summary),
-                json_escape(&prompt)
-            );
-            http_response("200 OK", "application/json", None, body.as_bytes())
+            let conversation_id = match query_param(query, "conversation_id") {
+                Some(id) => id.parse::<u64>().map(Some).map_err(|_| ()),
+                None => extract_json_uint(body_str, "conversation_id"),
+            };
+            let conversation_id = match conversation_id {
+                Ok(id) => id,
+                Err(()) => {
+                    return http_response(
+                        "400 Bad Request",
+                        "application/json",
+                        None,
+                        b"{\"error\":\"invalid_conversation_id\"}\n",
+                    );
+                }
+            };
+            let max_tokens = match query_param(query, "max_tokens") {
+                Some(value) => value.parse::<u64>().map(Some).map_err(|_| ()),
+                None => extract_json_uint(body_str, "max_tokens"),
+            };
+            let max_tokens = match max_tokens {
+                Ok(Some(value)) => value.clamp(1, 64) as usize,
+                Ok(None) => 24,
+                Err(()) => {
+                    return http_response(
+                        "400 Bad Request",
+                        "application/json",
+                        None,
+                        b"{\"error\":\"invalid_max_tokens\"}\n",
+                    );
+                }
+            };
+            match crate::ai_core::chat(&session.username, conversation_id, &prompt, max_tokens) {
+                Ok(result) => {
+                    let inference = result.inference;
+                    let body = format!(
+                        "{{\"mode\":\"model_inference\",\"conversation_id\":{},\"prompt\":\"{}\",\"output\":\"{}\",\"prompt_tokens\":{},\"generated_tokens\":{},\"elapsed_us\":{},\"elapsed_ms\":{},\"tokens_per_sec_x100\":{},\"aborted\":{}}}\n",
+                        result.conversation_id,
+                        json_escape(&prompt),
+                        json_escape(&inference.output),
+                        inference.prompt_tokens,
+                        inference.generated_tokens,
+                        inference.elapsed_us,
+                        inference.elapsed_ms,
+                        inference.tokens_per_sec_x100,
+                        inference.aborted
+                    );
+                    http_response("200 OK", "application/json", None, body.as_bytes())
+                }
+                Err(error) => {
+                    let (status, code) = match error {
+                        "No .nxm model loaded" => ("503 Service Unavailable", "model_unavailable"),
+                        "Conversation not found" => ("404 Not Found", "conversation_not_found"),
+                        "Prompt contains bytes unsupported by the model tokenizer" => {
+                            ("422 Unprocessable Entity", "unsupported_input")
+                        }
+                        "Prompt must be between 1 and 1024 bytes" => {
+                            ("400 Bad Request", "invalid_prompt")
+                        }
+                        _ => ("409 Conflict", "inference_failed"),
+                    };
+                    let body = format!(
+                        "{{\"error\":\"{}\",\"detail\":\"{}\"}}\n",
+                        code,
+                        json_escape(error)
+                    );
+                    http_response(status, "application/json", None, body.as_bytes())
+                }
+            }
         }
         ("POST", "/api/v1/ai/diagnose") => {
             let prompt = query_param(query, "prompt")

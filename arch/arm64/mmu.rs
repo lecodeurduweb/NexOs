@@ -33,6 +33,9 @@ pub const USER_VA_BASE: u64 = 0x0000_0100_0000_0000; // L0[2]
 pub const USER_STACK_TOP: u64 = 0x0000_0100_0010_0000;
 pub const USER_MMAP_BASE: u64 = 0x0000_0100_0100_0000;
 pub const USER_VA_END: u64 = 0x0000_0100_1000_0000;
+pub const AI_ARENA_VA_BASE: u64 = 0x0000_3000_0000_0000;
+pub const AI_ARENA_VA_LIMIT_BYTES: usize = 8 * 1024 * 1024 * 1024;
+const AI_ARENA_VA_END: u64 = AI_ARENA_VA_BASE + AI_ARENA_VA_LIMIT_BYTES as u64;
 
 const MAIR_IDX_NORMAL_WB: u64 = 0; // 0xFF
 const MAIR_IDX_DEVICE: u64 = 1; // 0x00
@@ -97,6 +100,11 @@ pub struct PageTable {
     entries: [u64; 512],
 }
 
+#[inline]
+fn is_ai_arena_va(va: u64) -> bool {
+    (AI_ARENA_VA_BASE..AI_ARENA_VA_END).contains(&va)
+}
+
 static KERNEL_L0_PADDR: AtomicU64 = AtomicU64::new(0);
 static PAGE_TABLE_LOCK: SpinLock<()> = SpinLock::new(());
 static PM_WDOG_MAPPED: AtomicBool = AtomicBool::new(false);
@@ -118,6 +126,9 @@ unsafe fn get_or_alloc_table(parent: &mut PageTable, idx: usize) -> Result<&'sta
 
 /// Map a single 4 KiB page `va -> pa` in the table rooted at `l0_paddr`.
 pub fn map_page_4k(l0_paddr: u64, va: u64, pa: u64, attr: MemAttr) -> Result<(), &'static str> {
+    if is_ai_arena_va(va) {
+        return Err("AI arena VA requires an AI-owned mapping");
+    }
     let l0_idx = ((va >> 39) & 0x1FF) as usize;
     let l1_idx = ((va >> 30) & 0x1FF) as usize;
     let l2_idx = ((va >> 21) & 0x1FF) as usize;
@@ -134,8 +145,62 @@ pub fn map_page_4k(l0_paddr: u64, va: u64, pa: u64, attr: MemAttr) -> Result<(),
     Ok(())
 }
 
+/// Map a previously unmapped 4 KiB page without replacing an existing mapping.
+pub fn map_ai_page_4k_if_unmapped(l0_paddr: u64, va: u64, pa: u64) -> Result<(), &'static str> {
+    if l0_paddr == 0
+        || (va & (PAGE_SIZE as u64 - 1)) != 0
+        || (pa & (PAGE_SIZE as u64 - 1)) != 0
+        || !is_ai_arena_va(va)
+        || l0_paddr != kernel_l0_paddr()
+        || !phys::is_ai_frame(pa)
+    {
+        return Err("Invalid AI-owned 4 KiB mapping");
+    }
+
+    let l0_idx = ((va >> 39) & 0x1FF) as usize;
+    let l1_idx = ((va >> 30) & 0x1FF) as usize;
+    let l2_idx = ((va >> 21) & 0x1FF) as usize;
+    let l3_idx = ((va >> 12) & 0x1FF) as usize;
+
+    let _guard = PAGE_TABLE_LOCK.lock();
+    unsafe {
+        let l0 = &mut *(l0_paddr as *mut PageTable);
+        let l1 = get_or_alloc_table(l0, l0_idx)?;
+        let l2 = get_or_alloc_table(l1, l1_idx)?;
+        let l3 = get_or_alloc_table(l2, l2_idx)?;
+        if (l3.entries[l3_idx] & PTE_VALID) != 0 {
+            return Err("Virtual address is already mapped");
+        }
+        l3.entries[l3_idx] =
+            (pa & ADDR_MASK_4K) | PTE_VALID | PTE_TABLE_OR_PAGE | MemAttr::NormalRw.to_pte_flags();
+    }
+    Ok(())
+}
+
 /// Unmap a single 4 KiB page `va` from `l0_paddr`, returning the unmapped PA if present.
 pub fn unmap_page_4k(l0_paddr: u64, va: u64) -> Result<Option<u64>, &'static str> {
+    if is_ai_arena_va(va) {
+        return Err("AI arena VA requires the AI-owned unmap API");
+    }
+    unmap_page_4k_impl(l0_paddr, va, false)
+}
+
+/// Unmap a 4 KiB AI arena page after verifying its frame is AI-owned.
+pub fn unmap_ai_page_4k(l0_paddr: u64, va: u64) -> Result<Option<u64>, &'static str> {
+    if !is_ai_arena_va(va) || l0_paddr != kernel_l0_paddr() {
+        return Err("Invalid AI arena unmap");
+    }
+    unmap_page_4k_impl(l0_paddr, va, true)
+}
+
+fn unmap_page_4k_impl(
+    l0_paddr: u64,
+    va: u64,
+    ai_owned: bool,
+) -> Result<Option<u64>, &'static str> {
+    if l0_paddr == 0 || (va & (PAGE_SIZE as u64 - 1)) != 0 || va >= (1u64 << 48) {
+        return Err("Invalid 4 KiB unmap address");
+    }
     let l0_idx = ((va >> 39) & 0x1FF) as usize;
     let l1_idx = ((va >> 30) & 0x1FF) as usize;
     let l2_idx = ((va >> 21) & 0x1FF) as usize;
@@ -161,8 +226,12 @@ pub fn unmap_page_4k(l0_paddr: u64, va: u64) -> Result<Option<u64>, &'static str
         let l3 = &mut *((l2_ent & ADDR_MASK_4K) as *mut PageTable);
         let old = l3.entries[l3_idx];
         if (old & PTE_VALID) != 0 {
+            let pa = old & ADDR_MASK_4K;
+            if ai_owned && !phys::is_ai_frame(pa) {
+                return Err("AI arena mapping does not reference an AI-owned frame");
+            }
             l3.entries[l3_idx] = 0;
-            Ok(Some(old & ADDR_MASK_4K))
+            Ok(Some(pa))
         } else {
             Ok(None)
         }
@@ -173,6 +242,10 @@ pub fn unmap_page_4k(l0_paddr: u64, va: u64) -> Result<Option<u64>, &'static str
 pub fn map_block_2m(l0_paddr: u64, va: u64, pa: u64, attr: MemAttr) -> Result<(), &'static str> {
     if (va & (BLOCK_2M - 1)) != 0 || (pa & (BLOCK_2M - 1)) != 0 {
         return Err("map_block_2m requires 2 MiB alignment");
+    }
+    let end = va.saturating_add(BLOCK_2M);
+    if va < AI_ARENA_VA_END && AI_ARENA_VA_BASE < end {
+        return Err("2 MiB mapping overlaps the AI arena VA");
     }
     let l0_idx = ((va >> 39) & 0x1FF) as usize;
     let l1_idx = ((va >> 30) & 0x1FF) as usize;
@@ -335,7 +408,13 @@ pub fn dcache_invalidate_range(addr: usize, len: usize) {
 #[inline]
 pub fn invalidate_tlb_all() {
     unsafe {
-        asm!("tlbi vmalle1is", "dsb ish", "isb", options(nostack));
+        asm!(
+            "dsb ishst",
+            "tlbi vmalle1is",
+            "dsb ish",
+            "isb",
+            options(nostack)
+        );
     }
 }
 
@@ -566,7 +645,7 @@ pub fn unmap_user_region(user_l0: u64, va: u64, len_bytes: u64) -> Result<usize,
     Ok(freed)
 }
 
-fn is_page_mapped_in_l0(l0_paddr: u64, va: u64) -> bool {
+pub fn is_page_mapped_in_l0(l0_paddr: u64, va: u64) -> bool {
     let l0_idx = ((va >> 39) & 0x1FF) as usize;
     let l1_idx = ((va >> 30) & 0x1FF) as usize;
     let l2_idx = ((va >> 21) & 0x1FF) as usize;

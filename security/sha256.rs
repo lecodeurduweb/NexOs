@@ -233,7 +233,12 @@ pub fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
 
 /// Standard IEEE 802.3 CRC-32 (polynomial 0xEDB88320 reflected).
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
+    crc32_update(0, data)
+}
+
+/// Extend a finalized IEEE 802.3 CRC-32 value with another input chunk.
+pub fn crc32_update(previous: u32, data: &[u8]) -> u32 {
+    let mut crc = !previous;
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
