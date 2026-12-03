@@ -41,7 +41,10 @@
 ## 4. API de conversation
 
 - `POST /api/v1/ai/chat` utilise le modèle `.nxm` chargé, retourne `503 model_unavailable` si aucun modèle n'est chargé, et accepte `prompt`, `max_tokens` ainsi qu'un `conversation_id` numérique dans le corps JSON.
-- Lorsque le tokenizer v2 contient les marqueurs ChatML requis, le prompt de chat est formaté avec les rôles system/user/assistant ; sinon, le format texte historique reste utilisé. Ce choix de format n'est pas une preuve de qualité conversationnelle.
+- Lorsque le tokenizer v2 contient les marqueurs ChatML requis, le prompt est ordonné system,
+  historique user/assistant chronologique, utilisateur courant, puis préfixe assistant ; sinon,
+  le format texte historique reste utilisé. L'historique conserve les tours récents qui tiennent
+  dans la limite de 4 Kio. Ce choix de format n'est pas une preuve de qualité conversationnelle.
 - L'historique est volatil et borné à 8 conversations, 6 tours chacune et 4 Kio de contexte ; il est isolé par utilisateur. Ce n'est pas un mode diagnostic ni une preuve de qualité conversationnelle.
 
 ## 5. Mesures de référence (QEMU `virt`, Cortex-A72)

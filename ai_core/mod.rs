@@ -126,20 +126,38 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
 
 fn build_chat_prompt(turns: &[ChatTurn], prompt: &str, chatml: bool) -> String {
     if chatml {
-        let mut context = format!(
-            "<|im_start|>system\nYou are NexOS, a helpful assistant. Reply in the user's language.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+        let mut context = String::from(
+            "<|im_start|>system\nYou are NexOS, a helpful assistant. Reply in the user's language.<|im_end|>\n",
+        );
+        let current_turn = format!(
+            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
             prompt
         );
+        let mut first_turn = turns.len();
+        let mut history_bytes = 0usize;
         for turn in turns.iter().rev() {
             let previous = format!(
                 "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n{}<|im_end|>\n",
                 turn.user, turn.assistant
             );
-            if previous.len().saturating_add(context.len()) > MAX_CHAT_CONTEXT_BYTES {
+            let total_bytes = context
+                .len()
+                .saturating_add(current_turn.len())
+                .saturating_add(history_bytes)
+                .saturating_add(previous.len());
+            if total_bytes > MAX_CHAT_CONTEXT_BYTES {
                 break;
             }
-            context = format!("{}{}", previous, context);
+            first_turn -= 1;
+            history_bytes = history_bytes.saturating_add(previous.len());
         }
+        for turn in &turns[first_turn..] {
+            context.push_str(&format!(
+                "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n{}<|im_end|>\n",
+                turn.user, turn.assistant
+            ));
+        }
+        context.push_str(&current_turn);
         return context;
     }
     let mut context = format!("user: {} assistant:", prompt);
@@ -151,6 +169,34 @@ fn build_chat_prompt(turns: &[ChatTurn], prompt: &str, chatml: bool) -> String {
         context = format!("{}{}", previous, context);
     }
     context
+}
+
+fn chat_prompt_self_test() -> Result<(), &'static str> {
+    let turns = [ChatTurn {
+        user: String::from("earlier question"),
+        assistant: String::from("earlier answer"),
+    }];
+    let prompt = build_chat_prompt(&turns, "current question", true);
+    let system = prompt
+        .find("<|im_start|>system")
+        .ok_or("Missing ChatML system message")?;
+    let previous_user = prompt
+        .find("earlier question")
+        .ok_or("Missing previous ChatML user turn")?;
+    let previous_assistant = prompt
+        .find("earlier answer")
+        .ok_or("Missing previous ChatML assistant turn")?;
+    let current_user = prompt
+        .find("current question")
+        .ok_or("Missing current ChatML user turn")?;
+    if system < previous_user
+        && previous_user < previous_assistant
+        && previous_assistant < current_user
+    {
+        Ok(())
+    } else {
+        Err("ChatML turns are not in chronological role order")
+    }
 }
 
 fn model_supports_chatml() -> bool {
@@ -259,6 +305,10 @@ fn effective_heap_budget_bytes() -> usize {
 
 pub fn init() {
     memory::init();
+    if let Err(e) = chat_prompt_self_test() {
+        klog!(LogLevel::Error, "ai", "Chat prompt self-test failed: {}", e);
+        return;
+    }
     if let Err(e) = tokenizer::NxmTokenizer::self_test() {
         klog!(LogLevel::Error, "ai", "Tokenizer self-test failed: {}", e);
         return;
