@@ -333,7 +333,7 @@ def main():
         diagnosis = json.loads(body)
         assert diagnosis["agent"] == "memory" and "pa_bits" in diagnosis["observation"]
 
-        chat_prompt = "Say only: computer." if qwen_model_test else (
+        chat_prompt = "What is a computer? Answer briefly." if qwen_model_test else (
             "Once upon a time" if real_model_test else "nexos status"
         )
         code, body = https_req(
@@ -344,7 +344,7 @@ def main():
             data=json.dumps(
                 {
                     "prompt": chat_prompt,
-                    "max_tokens": 1 if qwen_model_test else 24 if real_model_test else 1,
+                    "max_tokens": 8 if qwen_model_test else 24 if real_model_test else 1,
                 }
             ).encode(),
         )
@@ -382,9 +382,9 @@ def main():
             timeout=inference_timeout,
             data=json.dumps(
                 {
-                    "prompt": "Repeat the word." if qwen_model_test else "status",
+                    "prompt": "What did you just describe?" if qwen_model_test else "status",
                     "conversation_id": conversation_id,
-                    "max_tokens": 1 if qwen_model_test else 8,
+                    "max_tokens": 2 if qwen_model_test else 8,
                 }
             ).encode(),
         )
