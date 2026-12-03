@@ -2,6 +2,8 @@
 //!
 //! Parameterized strictly by MMIO base address so it can be driven from
 //! DTB-discovered addresses on both QEMU `virt` and Raspberry Pi 4 (UART0).
+//! The driver is exercised on QEMU `virt`; BCM2711 GPIO routing, firmware clock
+//! assumptions, and physical UART I/O remain unvalidated on a Raspberry Pi 4.
 
 use core::ptr::{read_volatile, write_volatile};
 

@@ -231,6 +231,28 @@ pub fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+const fn build_crc32_table() -> [u32; 256] {
+    let mut table = [0; 256];
+    let mut index = 0;
+    while index < table.len() {
+        let mut crc = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[index] = crc;
+        index += 1;
+    }
+    table
+}
+
+const CRC32_TABLE: [u32; 256] = build_crc32_table();
+
 /// Standard IEEE 802.3 CRC-32 (polynomial 0xEDB88320 reflected).
 pub fn crc32(data: &[u8]) -> u32 {
     crc32_update(0, data)
@@ -240,11 +262,8 @@ pub fn crc32(data: &[u8]) -> u32 {
 pub fn crc32_update(previous: u32, data: &[u8]) -> u32 {
     let mut crc = !previous;
     for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        let index = ((crc ^ b as u32) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[index];
     }
     !crc
 }

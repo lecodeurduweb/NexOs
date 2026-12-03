@@ -109,7 +109,17 @@ screen -L -Logfile rpi4_uart_boot.log /dev/ttyUSB0 115200
 3. **Remarque sur les étapes avancées sur Pi 4 (`NON TESTÉ SUR MATÉRIEL`)** :
    - Les cœurs secondaires 1..3 sont réveillés via PSCI SMC/parking spin-table (`_secondary_start`).
    - Sous `board-rpi4`, si `Bcm2711Emmc2::init()` réussit et détecte une partition MBR/GPT FAT32, celle-ci est montée sur `/disk` (y compris `/disk/MODEL.NXM` si présent).
-   - `Bcm2711Genet` et `Bcm2711Emmc2` restent validés uniquement par **mock MMIO sous QEMU** (`NON TESTÉS SUR MATÉRIEL RÉEL`).
+   - `Bcm2711Genet` et `Bcm2711Emmc2` ne disposent que de tests automatisés par **mock/simulation**, sans vérification des périphériques physiques (`NON TESTÉS SUR MATÉRIEL RÉEL`).
+
+### Contrôles de fumée physiques — à exécuter sur un Pi 4
+
+Ces étapes constituent une procédure à effectuer et consigner; elles ne signifient pas que le matériel a déjà été validé. Capturer la console UART complète et noter le modèle/révision du Pi, le commit (`git rev-parse HEAD`) et les périphériques utilisés.
+
+1. **UART / console** : confirmer des caractères lisibles à 115200 8N1, l'invite `nexos#`, puis saisir `help` et `uptime`. Vérifier que la commande est reçue et que la valeur d'uptime augmente. Cela teste aussi RX, pas seulement la sortie de démarrage.
+2. **Timer** : dans le journal, confirmer le message de démarrage du Generic Timer et `Stage 5 verified: 30 periodic timer ticks observed`; comparer deux réponses `uptime` séparées de quelques secondes avec le temps écoulé. Un blocage ou une valeur qui n'avance pas est un échec.
+3. **EMMC2 / microSD** : confirmer `BCM2711 EMMC2 SD ready` avec un nombre de secteurs cohérent, puis `ls /disk` si une partition FAT reconnue est montée. Commencer en lecture seule. Pour vérifier écriture/lecture, utiliser une carte de test sauvegardée ou jetable, créer un fichier de test avec `write /disk/RPI4TEST.TXT rpi4-validation`, vérifier avec `cat /disk/RPI4TEST.TXT`, puis `sync` et `rm /disk/RPI4TEST.TXT`; ne jamais écrire directement dans les secteurs de démarrage ni sur une carte contenant des données non sauvegardées.
+4. **GENET / Ethernet** : connecter le RJ45 à un réseau actif et vérifier les LED de lien. Dans NexOS, lancer `ifconfig`; confirmer le MAC non nul, l'état de lien/compteurs et une adresse DHCP. Lancer `ping <adresse-de-la-passerelle>` et vérifier les réponses ainsi que l'augmentation des compteurs. Si le réseau n'offre pas DHCP, noter le repli statique et ne considérer le ping comme concluant que si cette adresse est routable dans le réseau de test.
+5. **Rapport** : conserver les lignes de log de chaque pilote, les sorties des commandes, le résultat (PASS/FAIL/BLOCKED) et le câblage/réseau/carte utilisés. Une réussite de mock ou de QEMU ne remplace aucun de ces tests sur le Pi.
 
 ---
 

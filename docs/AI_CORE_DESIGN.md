@@ -27,7 +27,7 @@
 
 - **Budget effectif** : plafonné à **5 Gio virtuels** par défaut, puis borné à l'arène et à la mémoire physique réellement libre. L'allocateur physique conserve `max(128 Mio, 25 % des cadres RAM détectés)` et sa marge de tables de pages. Le heap global reste limité à 64 Mio ; seuls le tokenizer et les petites structures temporaires y sont alloués.
 - **Zéro swap sur carte SD** : vérification stricte `required_bytes <= active_budget_bytes` avant toute allocation de tenseurs.
-- **Chargement en flux** : le VFS/FAT32 expose un lecteur séquentiel cluster par cluster. Le parseur remplit directement les allocations finales de tenseurs dans l'arène, calcule le CRC-32 incrémentalement et vérifie la taille exacte à la fin ; aucune copie complète du fichier n'est conservée. Le tokenizer reste en mémoire heap, avec estimation et contrôles de budget.
+- **Chargement en flux** : le VFS/FAT32 expose un lecteur séquentiel cluster par cluster. Le parseur remplit directement les allocations finales de tenseurs dans l'arène, calcule le CRC-32 IEEE incrémental avec une table de 256 entrées et vérifie la taille exacte à la fin ; aucune copie complète du fichier n'est conservée. Le tokenizer reste en mémoire heap, avec estimation et contrôles de budget.
 - **Démon supervisé** : enregistré sous le nom `ai-core` dans `kernel/services.rs` (priorité `135`, politique `RestartPolicy::Always`).
 
 ### Arène physique dédiée (`memory/ai_arena.rs`)

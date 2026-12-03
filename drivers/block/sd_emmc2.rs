@@ -1,6 +1,8 @@
 //! Raspberry Pi 4 (BCM2711) EMMC2 / SDHCI Host Controller Driver.
 //!
-//! STATUS: COMPILÉ + TESTÉ PAR MOCK MMIO / NON TESTÉ SUR MATÉRIEL (QEMU 7.2.22 lacks `raspi4b`).
+//! STATUS: Compiled; deterministic bus mock only. The mock does not validate
+//! BCM2711 controller behavior, SD-card signaling, or physical media I/O; no Pi 4
+//! hardware test has been performed (QEMU 7.2.22 lacks `raspi4b`).
 //! Address discovered dynamically via DTB (`compatible = "brcm,bcm2711-emmc2"`).
 
 use alloc::collections::VecDeque;
