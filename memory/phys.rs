@@ -213,7 +213,7 @@ impl PhysAllocator {
         if size == 0 {
             return;
         }
-        let aligned_start = (start + (PAGE_SIZE as u64 - 1)) & !(PAGE_SIZE as u64 - 1);
+        let aligned_start = start.saturating_add(PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
         let end_addr = start.saturating_add(size).min(self.max_phys_addr) & !(PAGE_SIZE as u64 - 1);
         if end_addr <= aligned_start {
             return;
@@ -373,11 +373,11 @@ fn find_bitmap_placement(
     needed_bytes: u64,
     arch_limit: u64,
 ) -> Option<u64> {
-    let needed_aligned = (needed_bytes + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
+    let needed_aligned = needed_bytes.checked_add(PAGE_SIZE as u64 - 1)? & !(PAGE_SIZE as u64 - 1);
 
     for i in 0..dtb.mem_count {
         let reg = dtb.mem_regions[i];
-        let reg_start = (reg.base + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
+        let reg_start = reg.base.saturating_add(PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
         let reg_end = reg.base.saturating_add(reg.size).min(arch_limit) & !(PAGE_SIZE as u64 - 1);
 
         let mut cand = reg_start.max(PAGE_SIZE as u64);
@@ -390,7 +390,10 @@ fn find_bitmap_placement(
             } else {
                 for r in &dtb.rsv_regions[..dtb.rsv_count] {
                     let rs = r.base & !(PAGE_SIZE as u64 - 1);
-                    let re = (r.base.saturating_add(r.size) + PAGE_SIZE as u64 - 1)
+                    let re = r
+                        .base
+                        .saturating_add(r.size)
+                        .saturating_add(PAGE_SIZE as u64 - 1)
                         & !(PAGE_SIZE as u64 - 1);
                     if overlaps(cand, cand_end, rs, re) {
                         collision_end = Some(re);
@@ -402,7 +405,7 @@ fn find_bitmap_placement(
             match collision_end {
                 None => return Some(cand),
                 Some(next) => {
-                    cand = (next + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
+                    cand = next.saturating_add(PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
                 }
             }
         }
@@ -599,6 +602,24 @@ pub fn stats() -> PhysMemStats {
 }
 
 pub fn self_test() -> Result<(), &'static str> {
+    let mut overflow_dtb = DeviceTreeInfo::empty();
+    overflow_dtb.mem_count = 1;
+    overflow_dtb.mem_regions[0] = crate::drivers::dtb::PhysRegion {
+        base: u64::MAX - 0x7ff,
+        size: 0x1000,
+    };
+    if find_bitmap_placement(
+        &overflow_dtb,
+        0,
+        0,
+        PAGE_SIZE as u64,
+        u64::MAX,
+    )
+    .is_some()
+    {
+        return Err("Physical bitmap placement wrapped an overflowing RAM base");
+    }
+
     let mut allocator = PHYS.lock();
     if allocator.free_frame(0, false).is_ok() {
         return Err("Physical allocator released the reserved null frame");

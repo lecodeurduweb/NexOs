@@ -316,12 +316,19 @@ pub fn init() {
     // Stat first so boot does not copy the whole model just to check whether it exists.
     if vfs::is_disk_mounted() {
         match vfs::stat("/disk/MODEL.NXM") {
-            Ok(entry) if !entry.is_dir => match load_from_vfs("/disk/MODEL.NXM") {
-                Ok(msg) => klog!(LogLevel::Info, "ai", "Auto-loaded model: {}", msg),
-                Err(e) => {
-                    klog!(LogLevel::Warn, "ai", "Auto-load /disk/MODEL.NXM skipped: {}", e)
+            Ok(entry) if !entry.is_dir => {
+                klog!(
+                    LogLevel::Info,
+                    "ai",
+                    "Streaming /disk/MODEL.NXM from mounted storage"
+                );
+                match load_from_vfs("/disk/MODEL.NXM") {
+                    Ok(msg) => klog!(LogLevel::Info, "ai", "Auto-loaded model: {}", msg),
+                    Err(e) => {
+                        klog!(LogLevel::Warn, "ai", "Auto-load /disk/MODEL.NXM skipped: {}", e)
+                    }
                 }
-            },
+            }
             Ok(_) => klog!(
                 LogLevel::Warn,
                 "ai",

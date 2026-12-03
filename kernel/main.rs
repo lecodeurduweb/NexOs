@@ -235,6 +235,57 @@ pub extern "C" fn kernel_entry(dtb_ptr: usize, boot_el: u64) -> ! {
                 )
                 .expect("map_page_4k test_va");
                 arch::mmu::invalidate_tlb_all();
+                let kernel_l0 = arch::mmu::kernel_l0_paddr();
+                assert!(arch::mmu::map_page_4k(
+                    kernel_l0 + 1,
+                    test_va,
+                    p1,
+                    arch::mmu::MemAttr::NormalRw,
+                )
+                .is_err());
+                assert!(arch::mmu::map_block_2m(
+                    kernel_l0 + 1,
+                    test_va,
+                    0,
+                    arch::mmu::MemAttr::NormalRw,
+                )
+                .is_err());
+                assert!(arch::mmu::map_page_4k(
+                    kernel_l0,
+                    test_va + 1,
+                    p1,
+                    arch::mmu::MemAttr::NormalRw,
+                )
+                .is_err());
+                assert!(arch::mmu::map_page_4k(
+                    kernel_l0,
+                    test_va,
+                    p1 + 1,
+                    arch::mmu::MemAttr::NormalRw,
+                )
+                .is_err());
+                arch::mmu::map_page_4k(
+                    kernel_l0,
+                    test_va,
+                    p1,
+                    arch::mmu::MemAttr::NormalRw,
+                )
+                .expect("identical page mapping should be idempotent");
+                assert!(arch::mmu::map_page_4k(
+                    kernel_l0,
+                    test_va,
+                    0,
+                    arch::mmu::MemAttr::NormalRw,
+                )
+                .is_err());
+                assert!(arch::mmu::map_block_2m(
+                    kernel_l0,
+                    test_va,
+                    0,
+                    arch::mmu::MemAttr::NormalRw,
+                )
+                .is_err());
+                assert_eq!(arch::mmu::translate_el1(test_va), Some(p1));
 
                 unsafe {
                     core::ptr::write_volatile(test_va as *mut u64, 0xCAFE_BABE_1234_5678);
@@ -247,7 +298,7 @@ pub extern "C" fn kernel_entry(dtb_ptr: usize, boot_el: u64) -> ! {
                 klog!(
                     LogLevel::Info,
                     "mmu",
-                    "Stage 6 verified: VA {:#x} -> PA {:?} (expected {:#x}), kernel PA={:?}, DMA<1G={:?}",
+                    "Stage 6 verified: VA {:#x} -> PA {:?} (expected {:#x}), kernel PA={:?}, DMA<1G={:?}; mapping checks OK",
                     test_va,
                     translated,
                     p1,
@@ -263,6 +314,11 @@ pub extern "C" fn kernel_entry(dtb_ptr: usize, boot_el: u64) -> ! {
                 if let Err(e) = memory::heap::init() {
                     klog!(LogLevel::Error, "heap", "Init failed: {}", e);
                 } else {
+                    if let Err(e) = memory::heap::self_test() {
+                        klog!(LogLevel::Error, "heap", "Arithmetic self-test failed: {}", e);
+                    } else {
+                        klog!(LogLevel::Info, "heap", "Alignment/overflow self-test passed");
+                    }
                     {
                         let b = Box::new(0xDEAD_BEEF_CAFE_BABEu64);
                         let mut v = Vec::with_capacity(256);

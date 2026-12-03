@@ -126,6 +126,13 @@ unsafe fn get_or_alloc_table(parent: &mut PageTable, idx: usize) -> Result<&'sta
 
 /// Map a single 4 KiB page `va -> pa` in the table rooted at `l0_paddr`.
 pub fn map_page_4k(l0_paddr: u64, va: u64, pa: u64, attr: MemAttr) -> Result<(), &'static str> {
+    if l0_paddr == 0
+        || (l0_paddr & (PAGE_SIZE as u64 - 1)) != 0
+        || (va & (PAGE_SIZE as u64 - 1)) != 0
+        || (pa & (PAGE_SIZE as u64 - 1)) != 0
+    {
+        return Err("map_page_4k requires nonzero L0 and 4 KiB aligned addresses");
+    }
     if is_ai_arena_va(va) {
         return Err("AI arena VA requires an AI-owned mapping");
     }
@@ -140,7 +147,15 @@ pub fn map_page_4k(l0_paddr: u64, va: u64, pa: u64, attr: MemAttr) -> Result<(),
         let l1 = get_or_alloc_table(l0, l0_idx)?;
         let l2 = get_or_alloc_table(l1, l1_idx)?;
         let l3 = get_or_alloc_table(l2, l2_idx)?;
-        l3.entries[l3_idx] = (pa & ADDR_MASK_4K) | PTE_VALID | PTE_TABLE_OR_PAGE | attr.to_pte_flags();
+        let descriptor = (pa & ADDR_MASK_4K) | PTE_VALID | PTE_TABLE_OR_PAGE | attr.to_pte_flags();
+        if (l3.entries[l3_idx] & PTE_VALID) != 0 {
+            return if l3.entries[l3_idx] == descriptor {
+                Ok(())
+            } else {
+                Err("Virtual address is already mapped")
+            };
+        }
+        l3.entries[l3_idx] = descriptor;
     }
     Ok(())
 }
@@ -240,6 +255,9 @@ fn unmap_page_4k_impl(
 
 /// Map a 2 MiB block `va -> pa` in L2 (for large RAM/MMIO spans).
 pub fn map_block_2m(l0_paddr: u64, va: u64, pa: u64, attr: MemAttr) -> Result<(), &'static str> {
+    if l0_paddr == 0 || (l0_paddr & (PAGE_SIZE as u64 - 1)) != 0 {
+        return Err("map_block_2m requires a nonzero, 4 KiB aligned L0 page table");
+    }
     if (va & (BLOCK_2M - 1)) != 0 || (pa & (BLOCK_2M - 1)) != 0 {
         return Err("map_block_2m requires 2 MiB alignment");
     }
@@ -256,8 +274,16 @@ pub fn map_block_2m(l0_paddr: u64, va: u64, pa: u64, attr: MemAttr) -> Result<()
         let l0 = &mut *(l0_paddr as *mut PageTable);
         let l1 = get_or_alloc_table(l0, l0_idx)?;
         let l2 = get_or_alloc_table(l1, l1_idx)?;
+        let descriptor = (pa & !(BLOCK_2M - 1)) | PTE_VALID | attr.to_pte_flags();
+        if (l2.entries[l2_idx] & PTE_VALID) != 0 {
+            return if l2.entries[l2_idx] == descriptor {
+                Ok(())
+            } else {
+                Err("Virtual address is already mapped")
+            };
+        }
         // Block descriptor has bit 1 = 0
-        l2.entries[l2_idx] = (pa & !(BLOCK_2M - 1)) | PTE_VALID | attr.to_pte_flags();
+        l2.entries[l2_idx] = descriptor;
     }
     Ok(())
 }

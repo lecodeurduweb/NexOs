@@ -57,6 +57,13 @@ Run the Qwen fixture from the repository root with:
 python3 scripts/test_real_qwen_model.py
 ```
 
+The full-size Qwen boot permits up to 300 seconds for its 557,883,516-byte NXM
+to be streamed, integrity-checked, and loaded in QEMU before asserting that the
+admin listeners are ready. The smaller default fixture retains its 45-second
+startup bound. This longer bound does not skip model-load, conversation, or
+persistence assertions; it reflects the cost of loading the real model under
+QEMU emulation.
+
 The fixture downloads and hashes the GGUF and tokenizer, converts the real
 weights to NXM v2, verifies geometry and CRC-32, creates a 640 MiB FAT32 disk,
 and boots NexOS in QEMU. It sends a French instruction and a follow-up through

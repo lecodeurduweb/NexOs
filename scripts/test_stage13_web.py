@@ -78,8 +78,8 @@ def basic_auth(user, pw):
 
 def wait_for_markers(fd, markers, timeout=45.0):
     buf = b""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         r, _, _ = select.select([fd], [], [], 0.1)
         if r:
             try:
@@ -97,6 +97,7 @@ def wait_for_markers(fd, markers, timeout=45.0):
 def main():
     real_model_test = os.environ.get("NEXOS_REAL_MODEL_TEST") == "1"
     qwen_model_test = os.environ.get("NEXOS_QWEN_MODEL_TEST") == "1"
+    startup_timeout = 300.0 if qwen_model_test else 45.0
     if not real_model_test:
         subprocess.run(["python3", "scripts/mk_test_disk.py"], check=True)
     else:
@@ -108,21 +109,27 @@ def main():
     os.close(slave)
 
     try:
+        startup_started = time.monotonic()
         buf = wait_for_markers(
             master,
             [
                 b"HTTP/1.1 Admin server listening on TCP :80",
                 b"HTTPS TLS 1.3 Admin server listening on TCP :443",
             ],
-            timeout=45.0,
+            timeout=startup_timeout,
         )
+        startup_elapsed = time.monotonic() - startup_started
         uart_text = buf.decode("utf-8", errors="replace")
         assert b"HTTP/1.1 Admin server listening on TCP :80" in buf, (
-            f"Web admin HTTP :80 did not start!\n--- UART ---\n{uart_text}"
+            f"Web admin HTTP :80 did not start after {startup_elapsed:.1f}s "
+            f"(QEMU exit code: {proc.poll()})!\n--- UART ---\n{uart_text}"
         )
         assert b"HTTPS TLS 1.3 Admin server listening on TCP :443" in buf, (
-            f"Web admin HTTPS :443 did not start!\n--- UART ---\n{uart_text}"
+            f"Web admin HTTPS :443 did not start after {startup_elapsed:.1f}s "
+            f"(QEMU exit code: {proc.poll()})!\n--- UART ---\n{uart_text}"
         )
+        if real_model_test:
+            print(f"[REAL MODEL BOOT] admin listeners ready in {startup_elapsed:.1f}s")
         time.sleep(0.25)
 
         m = re.search(r"one-time setup token=([0-9a-f]{24})", uart_text)
@@ -505,17 +512,24 @@ def main():
     proc2 = subprocess.Popen(["./run.sh"], stdin=slave2, stdout=slave2, stderr=slave2, close_fds=True)
     os.close(slave2)
     try:
+        reboot_started = time.monotonic()
         buf2 = wait_for_markers(
             master2,
             [
                 b"HTTP/1.1 Admin server listening on TCP :80",
                 b"HTTPS TLS 1.3 Admin server listening on TCP :443",
             ],
-            timeout=45.0,
+            timeout=startup_timeout,
         )
+        reboot_elapsed = time.monotonic() - reboot_started
         uart2 = buf2.decode("utf-8", errors="replace")
+        assert b"HTTP/1.1 Admin server listening on TCP :80" in buf2, (
+            f"Rebooted QEMU did not start HTTP after {reboot_elapsed:.1f}s "
+            f"(QEMU exit code: {proc2.poll()})!\n--- UART ---\n{uart2}"
+        )
         assert b"HTTPS TLS 1.3 Admin server listening on TCP :443" in buf2, (
-            f"Rebooted QEMU did not start HTTPS!\n--- UART ---\n{uart2}"
+            f"Rebooted QEMU did not start HTTPS after {reboot_elapsed:.1f}s "
+            f"(QEMU exit code: {proc2.poll()})!\n--- UART ---\n{uart2}"
         )
         time.sleep(0.25)
         assert "db_loaded=true" in uart2, f"Expected db_loaded=true on reboot!\n{uart2}"
