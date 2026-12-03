@@ -62,7 +62,8 @@ to be streamed, integrity-checked, and loaded in QEMU before asserting that the
 admin listeners are ready. Its chat and follow-up inference requests also have
 a 300-second timeout; the smaller fixtures retain their 6-second request bound
 and 45-second startup bound. To keep full-model QEMU inference bounded, the
-Qwen test generates up to 8 tokens for the first turn and 3 for the follow-up,
+Qwen test checks a one-word French answer and a context-dependent follow-up,
+allowing up to 4 tokens per turn,
 then exercises single-token inference and the minimum benchmark. These limits
 do not skip model-load, conversation, or persistence assertions; all requests
 still use the real weights and tokenizer.

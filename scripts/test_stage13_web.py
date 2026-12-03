@@ -333,7 +333,7 @@ def main():
         diagnosis = json.loads(body)
         assert diagnosis["agent"] == "memory" and "pa_bits" in diagnosis["observation"]
 
-        chat_prompt = "Explique simplement ce qu'est un ordinateur." if qwen_model_test else (
+        chat_prompt = "Réponds uniquement par le mot ordinateur." if qwen_model_test else (
             "Once upon a time" if real_model_test else "nexos status"
         )
         code, body = https_req(
@@ -345,7 +345,7 @@ def main():
                 {
                     "prompt": chat_prompt,
                     "max_tokens": (
-                        8 if qwen_model_test else 24 if real_model_test else 1
+                        4 if qwen_model_test else 24 if real_model_test else 1
                     ),
                 }
             ).encode(),
@@ -367,8 +367,13 @@ def main():
                     ensure_ascii=True,
                 )
             )
+        if qwen_model_test:
+            assert "ordinateur" in chat["output"].lower(), (
+                f"Qwen did not follow the French one-word instruction: {chat['output']!r}"
+            )
         else:
-            assert chat["generated_tokens"] == 1 and chat["output"].startswith(" arm64")
+            if not real_model_test:
+                assert chat["generated_tokens"] == 1 and chat["output"].startswith(" arm64")
         conversation_id = chat["conversation_id"]
 
         code, body = https_req(
@@ -378,9 +383,9 @@ def main():
             timeout=inference_timeout,
             data=json.dumps(
                 {
-                    "prompt": "Dans ton tour precedent, quelle machine as-tu expliquee ?" if qwen_model_test else "status",
+                    "prompt": "Quel mot as-tu donné ?" if qwen_model_test else "status",
                     "conversation_id": conversation_id,
-                    "max_tokens": 3 if qwen_model_test else 8,
+                    "max_tokens": 4 if qwen_model_test else 8,
                 }
             ).encode(),
         )
@@ -390,6 +395,10 @@ def main():
         assert followup["mode"] == "model_inference" and followup["generated_tokens"] > 0
         if real_model_test:
             assert followup["output"].strip()
+        if qwen_model_test:
+            assert "ordinateur" in followup["output"].lower(), (
+                f"Qwen follow-up did not use the prior answer: {followup['output']!r}"
+            )
 
         code, body = https_req(
             f"{sbase}/api/v1/ai/chat",
