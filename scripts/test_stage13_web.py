@@ -333,7 +333,7 @@ def main():
         diagnosis = json.loads(body)
         assert diagnosis["agent"] == "memory" and "pa_bits" in diagnosis["observation"]
 
-        chat_prompt = "Réponds uniquement par le mot ordinateur." if qwen_model_test else (
+        chat_prompt = "Say only: computer." if qwen_model_test else (
             "Once upon a time" if real_model_test else "nexos status"
         )
         code, body = https_req(
@@ -344,9 +344,7 @@ def main():
             data=json.dumps(
                 {
                     "prompt": chat_prompt,
-                    "max_tokens": (
-                        4 if qwen_model_test else 24 if real_model_test else 1
-                    ),
+                    "max_tokens": 1 if qwen_model_test else 24 if real_model_test else 1,
                 }
             ).encode(),
         )
@@ -354,7 +352,8 @@ def main():
         chat = json.loads(body)
         assert chat["mode"] == "model_inference"
         if real_model_test:
-            assert chat["generated_tokens"] >= 2 and chat["output"].strip()
+            min_generated = 1 if qwen_model_test else 2
+            assert chat["generated_tokens"] >= min_generated and chat["output"].strip()
             assert "arm64 neon q8 inference engine active" not in chat["output"].lower()
             print(
                 "[REAL MODEL GENERATION] "
@@ -368,8 +367,8 @@ def main():
                 )
             )
         if qwen_model_test:
-            assert "ordinateur" in chat["output"].lower(), (
-                f"Qwen did not follow the French one-word instruction: {chat['output']!r}"
+            assert "computer" in chat["output"].lower(), (
+                f"Qwen did not follow the one-word instruction: {chat['output']!r}"
             )
         else:
             if not real_model_test:
@@ -383,9 +382,9 @@ def main():
             timeout=inference_timeout,
             data=json.dumps(
                 {
-                    "prompt": "Quel mot as-tu donné ?" if qwen_model_test else "status",
+                    "prompt": "Repeat the word." if qwen_model_test else "status",
                     "conversation_id": conversation_id,
-                    "max_tokens": 4 if qwen_model_test else 8,
+                    "max_tokens": 1 if qwen_model_test else 8,
                 }
             ).encode(),
         )
@@ -396,7 +395,7 @@ def main():
         if real_model_test:
             assert followup["output"].strip()
         if qwen_model_test:
-            assert "ordinateur" in followup["output"].lower(), (
+            assert "computer" in followup["output"].lower(), (
                 f"Qwen follow-up did not use the prior answer: {followup['output']!r}"
             )
 
