@@ -263,6 +263,10 @@ pub fn init() {
         klog!(LogLevel::Error, "ai", "Tokenizer self-test failed: {}", e);
         return;
     }
+    if let Err(e) = model::rope_self_test() {
+        klog!(LogLevel::Error, "ai", "RoPE self-test failed: {}", e);
+        return;
+    }
     match tensor::self_test() {
         Ok(()) => {
             klog!(

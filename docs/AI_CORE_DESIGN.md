@@ -20,7 +20,7 @@
 3. **Tokenizer (`ai_core/tokenizer.rs`)** : v1 garde la segmentation Viterbi/SentencePiece et les tokens byte-fallback. v2 peut lire les merges GPT-2 BPE, traiter les tokens spéciaux, et utiliser les identifiants BOS/EOS du modèle. La segmentation des pré-tokens Unicode est volontairement limitée ; la parité complète avec les regex des tokenizers Hugging Face n'est pas encore démontrée.
 4. **Blocs Transformer (`forward_token`)** :
    - Déquantification de plongement (`tok_emb`).
-   - Par couche : `RMSNorm` avec epsilon du modèle, projections `Wq/Wk/Wv` via NEON Q8_0 GEMV et biais facultatifs, encodage positionnel rotatif (**RoPE** précalculé), cache **KV** par couche, attention causale GQA/MHA (`dot_f32` + `softmax`), projection `Wo` + résiduel, puis FFN **SwiGLU** (`w2(silu(w1(norm(x))) * w3(norm(x)))`).
+   - Par couche : `RMSNorm` avec epsilon du modèle, projections `Wq/Wk/Wv` via NEON Q8_0 GEMV et biais facultatifs, **RoPE précalculé en disposition split-half (première moitié contre seconde moitié)**, cache **KV** par couche, attention causale GQA/MHA (`dot_f32` + `softmax`), projection `Wo` + résiduel, puis FFN **SwiGLU** (`w2(silu(w1(norm(x))) * w3(norm(x)))`).
    - Projection classificateur finale (`w_cls` ou poids liés) + échantillonnage glouton / Top-K température + indicateur `ABORT_FLAG`.
 
 ## 3. Gouvernance Mémoire & Supervision (`ai_core/mod.rs`)

@@ -129,6 +129,28 @@ pub struct NxmModel {
     rng_state: u64,
 }
 
+fn apply_rope(head: &mut [f32], cos: &[f32], sin: &[f32]) {
+    let half = head.len() / 2;
+    debug_assert_eq!(head.len() % 2, 0);
+    debug_assert_eq!(cos.len(), half);
+    debug_assert_eq!(sin.len(), half);
+    for j in 0..half {
+        let first = head[j];
+        let second = head[j + half];
+        head[j] = first * cos[j] - second * sin[j];
+        head[j + half] = second * cos[j] + first * sin[j];
+    }
+}
+
+pub fn rope_self_test() -> Result<(), &'static str> {
+    let mut values = [1.0, 2.0, 3.0, 4.0];
+    apply_rope(&mut values, &[0.0, 0.0], &[1.0, 1.0]);
+    if values != [-3.0, -4.0, 1.0, 2.0] {
+        return Err("Split-half RoPE self-test failed");
+    }
+    Ok(())
+}
+
 fn read_q8_matrix(
     reader: &mut NxmPayloadReader<'_>,
     rows: usize,
@@ -400,28 +422,22 @@ impl NxmModel {
                 }
             }
 
-            // Apply Rotary Position Embedding (RoPE) to Q and K
+            // Qwen2/Llama RoPE rotates the first and second halves of each head.
             for h in 0..n_heads {
                 let qh = &mut self.q[h * head_dim..(h + 1) * head_dim];
-                for j in 0..half_hd {
-                    let c = self.rope_cos[rope_off + j];
-                    let s = self.rope_sin[rope_off + j];
-                    let q0 = qh[2 * j];
-                    let q1 = qh[2 * j + 1];
-                    qh[2 * j] = q0 * c - q1 * s;
-                    qh[2 * j + 1] = q0 * s + q1 * c;
-                }
+                apply_rope(
+                    qh,
+                    &self.rope_cos[rope_off..rope_off + half_hd],
+                    &self.rope_sin[rope_off..rope_off + half_hd],
+                );
             }
             for h in 0..self.hdr.n_kv_heads {
                 let kh = &mut self.k[h * head_dim..(h + 1) * head_dim];
-                for j in 0..half_hd {
-                    let c = self.rope_cos[rope_off + j];
-                    let s = self.rope_sin[rope_off + j];
-                    let k0 = kh[2 * j];
-                    let k1 = kh[2 * j + 1];
-                    kh[2 * j] = k0 * c - k1 * s;
-                    kh[2 * j + 1] = k0 * s + k1 * c;
-                }
+                apply_rope(
+                    kh,
+                    &self.rope_cos[rope_off..rope_off + half_hd],
+                    &self.rope_sin[rope_off..rope_off + half_hd],
+                );
             }
 
             // Store K and V in layer cache at `pos_clamped`
