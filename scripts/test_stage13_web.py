@@ -383,7 +383,7 @@ def main():
             data=json.dumps(
                 {
                     "prompt": (
-                        "What was the main subject of your previous answer? Reply with one word."
+                        "What was the last word of your previous answer? Reply with one word."
                         if qwen_model_test
                         else "status"
                     ),
@@ -399,8 +399,11 @@ def main():
         if real_model_test:
             assert followup["output"].strip()
         if qwen_model_test:
-            assert "computer" in followup["output"].lower(), (
-                f"Qwen follow-up did not use the prior answer: {followup['output']!r}"
+            expected_last_word = (
+                chat["output"].strip().split()[-1].strip(".,!?;:\"'()[]{}").lower()
+            )
+            assert expected_last_word in followup["output"].lower().split(), (
+                f"Qwen follow-up did not recall {expected_last_word!r}: {followup['output']!r}"
             )
 
         code, body = https_req(
