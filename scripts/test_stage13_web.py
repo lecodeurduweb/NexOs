@@ -382,9 +382,13 @@ def main():
             timeout=inference_timeout,
             data=json.dumps(
                 {
-                    "prompt": "What did you just describe?" if qwen_model_test else "status",
+                    "prompt": (
+                        "What was the main subject of your previous answer? Reply with one word."
+                        if qwen_model_test
+                        else "status"
+                    ),
                     "conversation_id": conversation_id,
-                    "max_tokens": 8,
+                    "max_tokens": 2 if qwen_model_test else 8,
                 }
             ).encode(),
         )
