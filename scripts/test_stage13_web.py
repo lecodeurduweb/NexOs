@@ -342,7 +342,12 @@ def main():
             headers=bearer,
             timeout=inference_timeout,
             data=json.dumps(
-                {"prompt": chat_prompt, "max_tokens": 24 if real_model_test else 1}
+                {
+                    "prompt": chat_prompt,
+                    "max_tokens": (
+                        8 if qwen_model_test else 24 if real_model_test else 1
+                    ),
+                }
             ).encode(),
         )
         assert code == 200
@@ -375,7 +380,7 @@ def main():
                 {
                     "prompt": "Dans ton tour precedent, quelle machine as-tu expliquee ?" if qwen_model_test else "status",
                     "conversation_id": conversation_id,
-                    "max_tokens": 8,
+                    "max_tokens": 3 if qwen_model_test else 8,
                 }
             ).encode(),
         )
@@ -398,7 +403,9 @@ def main():
             f"{sbase}/api/v1/ai/chat",
             method="POST",
             headers=bearer,
-            data=json.dumps({"prompt": "?"}).encode(),
+            data=json.dumps(
+                {"prompt": "?", **({"max_tokens": 1} if qwen_model_test else {})}
+            ).encode(),
         )
         if real_model_test:
             short_chat = json.loads(body)
@@ -437,7 +444,13 @@ def main():
         repair_result = json.loads(body)
         assert repair_result["verified"] is True
 
-        code, body = https_req(f"{sbase}/api/v1/ai/infer?prompt=nexos%20status", method="POST", headers=bearer)
+        infer_max_tokens = "&max_tokens=1" if qwen_model_test else ""
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/infer?prompt=nexos%20status{infer_max_tokens}",
+            method="POST",
+            headers=bearer,
+            timeout=inference_timeout,
+        )
         assert code == 200
         ai_inf = json.loads(body)
         if real_model_test:
@@ -455,13 +468,33 @@ def main():
         else:
             assert "arm64 neon q8 inference engine active" in ai_inf["output"]
 
-        code, body = https_req(f"{sbase}/api/v1/ai/bench", method="POST", headers=bearer)
+        bench_max_tokens = "?max_tokens=4" if qwen_model_test else ""
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/bench{bench_max_tokens}",
+            method="POST",
+            headers=bearer,
+            timeout=inference_timeout,
+        )
         assert code == 200
         ai_b = json.loads(body)
         assert ai_b["kernel"] == "NEON_Q8_0" and ai_b["tokens_per_sec_x100"] > 0
 
         code, _ = https_req(f"{sbase}/api/v1/ai/unload", method="POST", headers=basic_auth("view1", view_pw))
         assert code == 403
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/load?path=/disk/BAD.GGF",
+            method="POST",
+            headers=bearer,
+        )
+        assert code == 400 and "GGUF" in body, f"Expected GGUF rejection, got {code}: {body}"
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/load?path=/disk/CORRUPT.NXM",
+            method="POST",
+            headers=bearer,
+        )
+        assert code == 400 and "CRC-32" in body, f"Expected CRC-32 rejection, got {code}: {body}"
+        code, body = https_req(f"{sbase}/api/v1/ai", headers=bearer)
+        assert code == 200 and json.loads(body)["model_loaded"] is True
         code, body = https_req(f"{sbase}/api/v1/ai/unload", method="POST", headers=bearer)
         assert code == 200 and json.loads(body)["was_loaded"] is True
         code, body = https_req(
@@ -475,13 +508,8 @@ def main():
             f"{sbase}/api/v1/ai/load?path=/disk/MODEL.NXM",
             method="POST",
             headers=bearer,
+            timeout=inference_timeout,
         )
-        assert code == 200 and json.loads(body)["loaded"] is True
-        code, body = https_req(f"{sbase}/api/v1/ai/load?path=/disk/BAD.GGF", method="POST", headers=bearer)
-        assert code == 400 and "GGUF" in body, f"Expected GGUF rejection, got {code}: {body}"
-        code, body = https_req(f"{sbase}/api/v1/ai/load?path=/disk/CORRUPT.NXM", method="POST", headers=bearer)
-        assert code == 400 and "CRC-32" in body, f"Expected CRC-32 rejection, got {code}: {body}"
-        code, body = https_req(f"{sbase}/api/v1/ai/load?path=/disk/MODEL.NXM", method="POST", headers=bearer)
         assert code == 200 and json.loads(body)["loaded"] is True
 
         # 10. Users CRUD + 5-failure lockout (429) + /api/v1/audit

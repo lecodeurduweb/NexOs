@@ -61,9 +61,11 @@ The full-size Qwen boot permits up to 300 seconds for its 557,883,516-byte NXM
 to be streamed, integrity-checked, and loaded in QEMU before asserting that the
 admin listeners are ready. Its chat and follow-up inference requests also have
 a 300-second timeout; the smaller fixtures retain their 6-second request bound
-and 45-second startup bound. These longer Qwen bounds do not skip model-load,
-conversation, or persistence assertions; they reflect the cost of loading and
-running the real model under QEMU emulation.
+and 45-second startup bound. To keep full-model QEMU inference bounded, the
+Qwen test generates up to 8 tokens for the first turn and 3 for the follow-up,
+then exercises single-token inference and the minimum benchmark. These limits
+do not skip model-load, conversation, or persistence assertions; all requests
+still use the real weights and tokenizer.
 
 The fixture downloads and hashes the GGUF and tokenizer, converts the real
 weights to NXM v2, verifies geometry and CRC-32, creates a 640 MiB FAT32 disk,
