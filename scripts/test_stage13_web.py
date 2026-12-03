@@ -384,7 +384,7 @@ def main():
                 {
                     "prompt": "What did you just describe?" if qwen_model_test else "status",
                     "conversation_id": conversation_id,
-                    "max_tokens": 2 if qwen_model_test else 8,
+                    "max_tokens": 8,
                 }
             ).encode(),
         )
