@@ -27,14 +27,14 @@ def http_req(url, method="GET", headers=None, data=None):
         return e.code, e.read().decode("utf-8", errors="replace")
 
 
-def https_req(url, method="GET", headers=None, data=None):
+def https_req(url, method="GET", headers=None, data=None, timeout=6.0):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     req = urllib.request.Request(url, method=method, headers=headers or {}, data=data)
     try:
-        with urllib.request.urlopen(req, timeout=6.0, context=ctx) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", errors="replace")
@@ -98,6 +98,7 @@ def main():
     real_model_test = os.environ.get("NEXOS_REAL_MODEL_TEST") == "1"
     qwen_model_test = os.environ.get("NEXOS_QWEN_MODEL_TEST") == "1"
     startup_timeout = 300.0 if qwen_model_test else 45.0
+    inference_timeout = 300.0 if qwen_model_test else 6.0
     if not real_model_test:
         subprocess.run(["python3", "scripts/mk_test_disk.py"], check=True)
     else:
@@ -339,6 +340,7 @@ def main():
             f"{sbase}/api/v1/ai/chat",
             method="POST",
             headers=bearer,
+            timeout=inference_timeout,
             data=json.dumps(
                 {"prompt": chat_prompt, "max_tokens": 24 if real_model_test else 1}
             ).encode(),
@@ -368,6 +370,7 @@ def main():
             f"{sbase}/api/v1/ai/chat",
             method="POST",
             headers=bearer,
+            timeout=inference_timeout,
             data=json.dumps(
                 {
                     "prompt": "Dans ton tour precedent, quelle machine as-tu expliquee ?" if qwen_model_test else "status",
