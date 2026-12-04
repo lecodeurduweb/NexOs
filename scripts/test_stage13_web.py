@@ -429,6 +429,7 @@ def main():
             data=json.dumps(
                 {"prompt": "?", **({"max_tokens": 1} if qwen_model_test else {})}
             ).encode(),
+            timeout=inference_timeout,
         )
         if real_model_test:
             short_chat = json.loads(body)
