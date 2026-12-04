@@ -35,3 +35,36 @@ python3 scripts/mk_test_disk.py build/test_disk.img
 # Suite complète (build, ELF W^X, image SD Pi 4, convertisseur .nxm, boot SMP, réseau TAP/PCAP, setup + TLS 1.3 + AI Core + persistance) :
 python3 tests/run_all.py
 ```
+
+## NexOS Control et assistant conversationnel
+
+NexOS Control s’exécute sur une machine hôte qui peut joindre le serveur NexOS
+et le fournisseur IA. Le compte NexOS sert à ouvrir la console. L’assistant
+reçoit les six derniers échanges et un résumé de la télémétrie disponible
+avec les permissions du compte. Il explique les problèmes et propose des
+étapes de diagnostic en lecture seule. La conversation reste en mémoire dans
+l’onglet jusqu’à sa fermeture, son rechargement ou la déconnexion.
+
+Avec Node.js 22.12+ ou 24, Python 3.10+ et Ollama installé sur l’hôte :
+
+```bash
+npm ci
+npm run build
+ollama pull qwen2.5:3b
+read -rsp 'Jeton de la passerelle IA : ' NEXOS_AI_GATEWAY_TOKEN
+export NEXOS_AI_GATEWAY_TOKEN
+NEXOS_URL=https://nexos.example NEXOS_OLLAMA_MODEL=qwen2.5:3b \
+  python3 scripts/nexos_ai_gateway.py --control-dir dist --timeout 90
+```
+
+Remplacer `nexos.example` par l’adresse du serveur, puis ouvrir
+`http://127.0.0.1:8765/` sur l’hôte. Pour un certificat NexOS autosigné,
+indiquer son certificat de confiance via `SSL_CERT_FILE`. Pour un accès à
+distance, garder l’écoute sur localhost et passer par un tunnel SSH ou un
+reverse proxy HTTPS. Le jeton de la passerelle protège ses routes d’intégration.
+
+Pour un fournisseur compatible OpenAI, utiliser `--provider openai` et
+configurer `NEXOS_AI_PROVIDER_URL` (sans le suffixe `/v1`),
+`NEXOS_AI_MODEL` et, si nécessaire, `NEXOS_AI_PROVIDER_API_KEY` sur l’hôte.
+Le fournisseur choisi reçoit les messages et la télémétrie résumée. Ollama
+local permet de les garder sur l’infrastructure du serveur.

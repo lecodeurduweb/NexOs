@@ -1,16 +1,29 @@
-import {FormEvent, ReactElement, useEffect, useState} from 'react';
+import {FormEvent, ReactElement, useEffect, useRef, useState} from 'react';
+
+import {Activity, ArrowUpRight, Bot, Boxes, Cpu, Database, LayoutDashboard, LogOut, Network, Server, Shield, Terminal, Timer} from 'lucide-react';
+import Assistant from './Assistant';
+
+const tabs = [
+  {id: 'overview', name: 'Vue d’ensemble', icon: LayoutDashboard},
+  {id: 'services', name: 'Services', icon: Boxes},
+  {id: 'processes', name: 'Processus', icon: Cpu},
+  {id: 'network', name: 'Réseau', icon: Network},
+  {id: 'storage', name: 'Stockage', icon: Database},
+  {id: 'security', name: 'Sécurité', icon: Shield},
+  {id: 'ai', name: 'Assistant IA', icon: Bot},
+  {id: 'logs', name: 'Journaux', icon: Terminal},
+];
 
 type User = {username:string;role:string;failed_attempts:number;locked:boolean};
 
 function api(path: string, init?: RequestInit) {
   const auth = sessionStorage.getItem('nexos_auth') || '';
+  const headers = new Headers(init?.headers);
+  if (auth && !headers.has("Authorization")) headers.set("Authorization", auth);
   return fetch(path, {
     ...init,
-    headers: {
-      ...(init?.headers || {}),
-      ...(auth ? {Authorization: auth} : {}),
-      'Cache-Control': 'no-store',
-    },
+    headers,
+    cache: 'no-store',
   });
 }
 
@@ -33,17 +46,26 @@ export default function App() {
   const [newUserPassword, setNewUserPassword] = useState('');
   const [newUserRole, setNewUserRole] = useState('viewer');
   const [logs, setLogs] = useState('');
-  const [agents, setAgents] = useState<any>(null);
-  const [aiStatus, setAiStatus] = useState<any>(null);
-  const [history, setHistory] = useState<any[]>([]);
-  const [memory, setMemory] = useState<any[]>([]);
-  const [prompt, setPrompt] = useState('');
-  const [answer, setAnswer] = useState('');
+  const [online, setOnline] = useState(false);
+  const [setupError, setSetupError] = useState(false);
   const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const refreshPending = useRef(false);
 
-  useEffect(() => {
-    fetch('/api/v1/setup/status').then(r => r.json()).then(setSetup).catch(() => setError('Cannot reach NexOS API'));
-  }, []);
+  async function checkSetup() {
+    setSetupError(false);
+    try {
+      const response = await fetch('/api/v1/setup/status');
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      if (typeof data.needs_setup !== 'boolean') throw new Error();
+      setSetup(data);
+    } catch {
+      setSetupError(true);
+    }
+  }
+
+  useEffect(() => { void checkSetup(); }, []);
 
   useEffect(() => {
     if (!auth) return;
@@ -53,95 +75,140 @@ export default function App() {
   }, [auth]);
 
   async function refresh() {
+    const currentAuth = sessionStorage.getItem('nexos_auth');
+    if (!currentAuth || refreshPending.current) return;
+    refreshPending.current = true;
     try {
-      const [s, sv, ta, ne, st, us, lg, ag, ai, hi, me] = await Promise.all([
+      const [s, sv, ta, ne, st, us, lg] = await Promise.all([
         api('/api/v1/system'), api('/api/v1/services'), api('/api/v1/tasks'),
         api('/api/v1/network'), api('/api/v1/storage'), api('/api/v1/users'),
-        api('/api/logs'), api('/api/v1/ai/agents'), api('/api/v1/ai/status'), api('/api/v1/ai/history'), api('/api/v1/ai/memory'),
+        api('/api/logs'),
       ]);
-      if ([s, sv, ta, ne, st, us, lg, ag, ai, hi, me].some(r => r.status === 401)) {
+      if (currentAuth !== sessionStorage.getItem('nexos_auth')) return;
+      if ([s, sv, ta, ne, st, us, lg].some(r => r.status === 401)) {
         sessionStorage.removeItem('nexos_auth');
         setAuth('');
         return;
       }
-      setSystem(await s.json());
-      const svd = await sv.json(); setServices(svd.services || []);
-      const tad = await ta.json(); setTasks(tad.tasks || []);
-      setNetwork(await ne.json());
-      setStorage(await st.json());
-      const usd = await us.json(); setUsers(usd.users || []);
-      setLogs(await lg.text());
-      setAgents(await ag.json());
-      setAiStatus(await ai.json());
-      const hid = await hi.json(); setHistory(hid.history || []);
-      const med = await me.json(); setMemory(med.memory || []);
-      setError('');
-    } catch (e) {
-      setError('Live NexOS API refresh failed');
+      if (!s.ok) throw new Error();
+      const [systemData, serviceData, taskData, networkData, storageData, userData, logData] = await Promise.all([
+        s.json(), sv.ok ? sv.json() : {services: []}, ta.ok ? ta.json() : {tasks: []}, ne.ok ? ne.json() : null,
+        st.ok ? st.json() : null, us.ok ? us.json() : {users: []}, lg.ok ? lg.text() : '',
+      ]);
+      if (currentAuth !== sessionStorage.getItem('nexos_auth')) return;
+      setSystem(systemData);
+      setServices(serviceData.services || []);
+      setTasks(taskData.tasks || []);
+      setNetwork(networkData);
+      setStorage(storageData);
+      setUsers(userData.users || []);
+      setLogs(logData);
+      setOnline(true);
+    } catch {
+      if (currentAuth === sessionStorage.getItem('nexos_auth')) setOnline(false);
+    } finally {
+      refreshPending.current = false;
     }
   }
 
   async function login(e: FormEvent) {
     e.preventDefault();
-    const basic = 'Basic ' + btoa(`${username}:${password}`);
-    const r = await api('/api/login', {method:'POST', headers:{Authorization:basic}});
-    if (!r.ok) { setError((await r.json()).error || 'Login failed'); return; }
-    const data = await r.json();
-    sessionStorage.setItem('nexos_auth', 'Bearer ' + data.token);
-    setAuth('Bearer ' + data.token);
+    setSubmitting(true);
+    setError('');
+    try {
+      const credentials = new TextEncoder().encode(`${username}:${password}`);
+      const basic = 'Basic ' + btoa(Array.from(credentials, byte => String.fromCharCode(byte)).join(''));
+      const response = await api('/api/login', {method:'POST', headers:{Authorization:basic}});
+      if (!response.ok) {
+        setError(response.status === 401 ? 'Identifiant ou mot de passe incorrect.'
+          : response.status === 429 ? 'Trop de tentatives. Réessayez plus tard.'
+          : 'Connexion indisponible. Réessayez.');
+        return;
+      }
+      const {token} = await response.json();
+      if (typeof token !== 'string' || !token) throw new Error();
+      const bearer = 'Bearer ' + token;
+      sessionStorage.setItem('nexos_auth', bearer);
+      setPassword('');
+      setAuth(bearer);
+    } catch {
+      setError('Connexion indisponible. Réessayez.');
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   async function provision(e: FormEvent) {
     e.preventDefault();
-    const r = await fetch('/api/v1/setup', {
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({token:setupToken, username:setupUser, password:setupPassword}),
-    });
-    if (!r.ok) { setError((await r.json()).error || 'Setup failed'); return; }
-    setSetup({needs_setup:false});
+    setSubmitting(true);
     setError('');
+    try {
+      const response = await fetch('/api/v1/setup', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({token:setupToken, username:setupUser, password:setupPassword}),
+      });
+      if (!response.ok) throw new Error();
+      setUsername(setupUser);
+      setSetupToken('');
+      setSetupPassword('');
+      setSetup({needs_setup:false});
+    } catch {
+      setError('Configuration impossible. Vérifiez le jeton et les identifiants.');
+    } finally {
+      setSubmitting(false);
+    }
   }
 
-  async function serviceAction(action:string, name:string) {
-    await api(`/api/v1/services/${action}?name=${encodeURIComponent(name)}`, {method:'POST'});
-    await refresh();
+  async function serviceAction(action: 'start' | 'restart' | 'stop', name: string) {
+    const labels = {start: 'Démarrer', restart: 'Redémarrer', stop: 'Arrêter'};
+    if (!window.confirm(`${labels[action]} le service ${name} ?`)) return;
+    try {
+      const response = await api(`/api/v1/services/${action}?name=${encodeURIComponent(name)}`, {method:'POST'});
+      if (!response.ok) throw new Error();
+      setError('');
+      await refresh();
+    } catch {
+      setError('L’action sur le service a échoué.');
+    }
   }
 
-  async function sendPrompt(e:FormEvent) {
+  async function createUser(e: FormEvent) {
     e.preventDefault();
-    setAnswer('Analyzing live NexOS state...');
-    const r = await api('/api/v1/ai/chat', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({prompt})});
-    const data = await r.json();
-    setAnswer(r.ok ? `${data.agent}: ${data.observation}` : (data.error || 'AI diagnostic failed'));
+    setSubmitting(true);
+    try {
+      const response = await api('/api/v1/users', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({username: newUser, password: newUserPassword, role: newUserRole}),
+      });
+      if (!response.ok) throw new Error();
+      setNewUser('');
+      setNewUserPassword('');
+      setError('');
+      await refresh();
+    } catch {
+      setError('Création du compte impossible.');
+    } finally {
+      setSubmitting(false);
+    }
   }
 
-  async function createUser(e:FormEvent) {
-    e.preventDefault();
-    const r = await api(`/api/v1/users?user=${encodeURIComponent(newUser)}&pass=${encodeURIComponent(newUserPassword)}&role=${encodeURIComponent(newUserRole)}`, {method:'POST'});
-    if (!r.ok) { setError((await r.json()).error || 'User creation failed'); return; }
-    setNewUser(''); setNewUserPassword(''); setError('');
-    await refresh();
-  }
-
-  async function deleteUser(name:string) {
-    const r = await api(`/api/v1/users?user=${encodeURIComponent(name)}`, {method:'DELETE'});
-    if (!r.ok) { setError((await r.json()).error || 'User deletion failed'); return; }
-    setError('');
-    await refresh();
-  }
-
-  if (!setup) return <main className="loading">Connecting to NexOS...</main>;
+  if (!setup) return <main className="auth-shell"><div className="auth-card">
+    <Brand/>
+    <p>{setupError ? 'Serveur NexOS indisponible.' : 'Connexion au serveur…'}</p>
+    {setupError && <button onClick={checkSetup}>Réessayer</button>}
+  </div></main>;
 
   if (setup.needs_setup) return (
     <main className="auth-shell">
       <form className="auth-card" onSubmit={provision}>
-        <div className="brand"><span className="mark">N</span><div><b>NexOS</b><small>Initial provisioning</small></div></div>
-        <label>One-time setup token<input value={setupToken} onChange={e=>setSetupToken(e.target.value)} required /></label>
-        <label>Admin username<input value={setupUser} onChange={e=>setSetupUser(e.target.value)} required /></label>
-        <label>Admin password<input type="password" value={setupPassword} onChange={e=>setSetupPassword(e.target.value)} required minLength={8} /></label>
+        <Brand/><h1>Première configuration</h1>
+        <label>Jeton de configuration<input value={setupToken} onChange={e=>setSetupToken(e.target.value)} required /></label>
+        <label>Identifiant administrateur<input value={setupUser} onChange={e=>setSetupUser(e.target.value)} required /></label>
+        <label>Mot de passe administrateur<input type="password" value={setupPassword} onChange={e=>setSetupPassword(e.target.value)} required minLength={8} /></label>
         {error && <div className="error">{error}</div>}
-        <button>Provision NexOS</button>
+        <button disabled={submitting}>Configurer NexOS</button>
       </form>
     </main>
   );
@@ -149,62 +216,99 @@ export default function App() {
   if (!auth) return (
     <main className="auth-shell">
       <form className="auth-card" onSubmit={login}>
-        <div className="brand"><span className="mark">N</span><div><b>NexOS</b><small>Administration</small></div></div>
-        <label>Username<input value={username} onChange={e=>setUsername(e.target.value)} required /></label>
-        <label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} required /></label>
+        <Brand/><h1>Connexion</h1>
+        <label>Identifiant<input value={username} onChange={e=>setUsername(e.target.value)} required /></label>
+        <label>Mot de passe<input type="password" value={password} onChange={e=>setPassword(e.target.value)} required /></label>
         {error && <div className="error">{error}</div>}
-        <button>Sign in</button>
+        <button disabled={submitting}>Se connecter</button>
       </form>
     </main>
   );
 
-  const tabs = ['overview','services','processes','network','storage','security','ai','logs'];
+  const activeTab = tabs.find(item => item.id === tab);
+  const canManageServices = ['admin', 'operator'].includes(system?.auth_role);
+  const canManageUsers = system?.auth_role === 'admin';
+  const usedMemory = system?.ram_total_mib > 0
+    ? Math.max(0, Math.min(100, Math.round(100 * (1 - system.ram_free_mib / system.ram_total_mib))))
+    : null;
 
   return (
     <main className="app-shell">
       <aside>
-        <div className="brand"><span className="mark">N</span><div><b>NexOS</b><small>ARM64 server</small></div></div>
-        <nav>{tabs.map(t => <button className={tab===t?'active':''} onClick={()=>setTab(t)} key={t}>{t}</button>)}</nav>
-        <button className="signout" onClick={()=>{sessionStorage.removeItem('nexos_auth');setAuth('');}}>Sign out</button>
+        <Brand/>
+        <nav aria-label="Navigation principale">{tabs.map(({id, name, icon: Icon}) =>
+          <button className={tab===id?'active':''} aria-current={tab===id?'page':undefined} onClick={()=>{setTab(id); setError('');}} key={id}><Icon size={18}/>{name}</button>
+        )}</nav>
+        <button className="signout" onClick={()=>{
+          sessionStorage.removeItem('nexos_auth');
+          setAuth(''); setOnline(false); setSystem(null); setPassword(''); setTab('overview');
+          setServices([]); setTasks([]); setNetwork(null); setStorage(null); setUsers([]); setLogs(''); setError('');
+        }}><LogOut size={17}/> Déconnexion</button>
       </aside>
-      <section>
-        <header><div><small>Board</small><b>{system?.board || 'NexOS'}</b></div><div className="live"><i /> Live telemetry</div></header>
-        {error && <div className="error">{error}</div>}
-        {tab==='overview' && <div className="grid">
-          <Metric label="RAM free" value={system ? `${system.ram_free_mib} MiB` : '—'} detail={system ? `${system.ram_total_mib} MiB total` : ''}/>
-          <Metric label="Tasks" value={system?.tasks_total ?? '—'} detail={`${system?.ctx_switches ?? 0} context switches`}/>
-          <Metric label="Services" value={system?.services_total ?? '—'} detail={`${services.filter(s=>s.state==='Running').length} running`}/>
-          <Metric label="Temperature" value="N/A" detail="No thermal sensor exposed"/>
-          <Metric label="Uptime" value={system ? `${Math.floor(system.uptime_ms/60000)} min` : '—'} detail={`${system?.uptime_ms ?? 0} ms`}/>
-          <Metric label="Network" value={network?.ip || 'Unconfigured'} detail={network?.mac || ''}/>
-        </div>}
-        {tab==='services' && <Table columns={['Service','State','PID','Restarts']} rows={services.map(s=>[s.name,s.state,s.pid ?? '—',s.restarts])} actions={services.map(s=><><button onClick={()=>serviceAction('restart',s.name)}>Restart</button><button onClick={()=>serviceAction('stop',s.name)}>Stop</button></>)}/>}
-        {tab==='processes' && <Table columns={['PID','Name','State','EL','CPU','Priority']} rows={tasks.map(t=>[t.id,t.name,t.state,t.el,t.cpu,t.prio])}/>}
-        {tab==='network' && <pre>{network ? JSON.stringify(network,null,2):'Loading...'}</pre>}
-        {tab==='storage' && <pre>{storage ? JSON.stringify(storage,null,2):'Loading...'}</pre>}
-        {tab==='security' && <>
-          <h2>Users</h2>
-          <Table columns={['Username','Role','Failures','Locked']} rows={users.map(u=>[u.username,u.role,u.failed_attempts,u.locked?'yes':'no'])}/>
-          <form className="auth-card" onSubmit={createUser} style={{marginTop:18,width:'100%',maxWidth:520}}>
-            <h3>Create user</h3>
-            <label>Username<input value={newUser} onChange={e=>setNewUser(e.target.value)} required/></label>
-            <label>Password<input type="password" value={newUserPassword} onChange={e=>setNewUserPassword(e.target.value)} required minLength={8}/></label>
-            <label>Role<select value={newUserRole} onChange={e=>setNewUserRole(e.target.value)}><option value="viewer">Viewer</option><option value="operator">Operator</option><option value="ai-agent">AI Agent</option><option value="admin">Admin</option></select></label>
-            <button>Create</button>
-          </form>
+      <section className="workspace">
+        <header className="topbar"><div><Server size={17}/><span>{system?.board || 'NexOS'}</span></div>
+          <div className={online ? 'live' : 'live offline'}><i />{online ? 'Connecté' : 'Hors ligne'}</div>
+        </header>
+        <div className="page-title"><h1>{activeTab?.name}</h1></div>
+        {error && <div className="error" role="alert">{error}</div>}
+        {tab==='overview' && <>
+          <div className="overview-banner">
+            <div><h2>Votre serveur NexOS</h2><p>{system?.dtb_model || 'Administration du serveur ARM64'}</p></div>
+            <button onClick={() => setTab('ai')}><Bot size={18}/> Ouvrir l’assistant <ArrowUpRight size={16}/></button>
+          </div>
+          <div className="metrics">
+            <Metric icon={Activity} label="Mémoire libre" value={system ? `${system.ram_free_mib} Mio` : '—'} detail={system ? `${system.ram_total_mib} Mio au total` : ''} progress={usedMemory}/>
+            <Metric icon={Cpu} label="Cœurs actifs" value={system ? `${system.online_cpus} / ${system.total_cpus}` : '—'} detail={system ? `${system.tasks_total} tâches` : ''}/>
+            <Metric icon={Boxes} label="Services" value={system?.services_total ?? '—'} detail={system ? `${services.filter(s=>String(s.state).toLowerCase()==='running').length} en cours d’exécution` : ''}/>
+            <Metric icon={Network} label="Adresse réseau" value={network?.ip || system?.net_ip || '—'} detail={network?.mac || ''}/>
+            <Metric icon={Database} label="Stockage" value={system ? (system.disk_mounted ? 'Monté' : 'Non monté') : '—'} detail="Volume système"/>
+            <Metric icon={Timer} label="Temps de service" value={system ? `${Math.floor(system.uptime_ms/60000)} min` : '—'} detail="Depuis le démarrage"/>
+          </div>
         </>}
-        {tab==='ai' && <div className="ai-layout">
-          <div><h2>AI agents</h2><pre>{agents ? JSON.stringify(agents,null,2):'Loading...'}</pre><h3>Engine</h3><pre>{aiStatus ? JSON.stringify(aiStatus,null,2):'Loading...'}</pre></div>
-          <div><h2>Diagnose</h2><form onSubmit={sendPrompt}><textarea value={prompt} onChange={e=>setPrompt(e.target.value)} placeholder="Diagnose network, memory, storage or process problems"/><button>Analyze</button></form><article className="answer">{answer || 'No diagnostic requested.'}</article><h3>Recent interventions</h3><pre>{JSON.stringify(history,null,2)}</pre><h3>Persistent AI memory</h3><pre>{JSON.stringify(memory,null,2)}</pre></div>
-        </div>}
-        {tab==='logs' && <pre className="logs">{logs || 'No kernel log entries.'}</pre>}
+        {tab==='services' && <Table columns={['Service','État','PID','Redémarrages']} rows={services.map(s=>[s.name,s.state,s.pid ?? '—',s.restarts])} actions={canManageServices ? services.map(s=><><button onClick={()=>serviceAction('start',s.name)}>Démarrer</button><button onClick={()=>serviceAction('restart',s.name)}>Redémarrer</button><button onClick={()=>serviceAction('stop',s.name)}>Arrêter</button></>) : undefined}/>}
+        {tab==='processes' && <Table columns={['PID','Nom','État','EL','CPU','Priorité']} rows={tasks.map(t=>[t.id,t.name,t.state,t.el,t.cpu,t.prio])}/>}
+        {tab==='network' && (network
+          ? <Table columns={['Paramètre', 'Valeur']} rows={[
+            ['Adresse IPv4', network.ip], ['Adresse IPv6', network.ipv6],
+            ['Adresse MAC', network.mac], ['Masque', network.mask],
+            ['Passerelle', network.gateway], ['DNS', network.dns],
+            ['Paquets reçus', network.rx_packets], ['Paquets émis', network.tx_packets],
+          ].map(([label, value]) => [label, value ?? '—'])}/>
+          : <p>Données réseau indisponibles.</p>)}
+        {tab==='storage' && (storage ? <>
+          <p className="storage-path">{storage.path || 'Volume système'}</p>
+          <Table columns={['Nom', 'Type', 'Taille (octets)']} rows={(storage.entries || []).map((entry: {name: string; is_dir: boolean; size: number}) =>
+            [entry.name, entry.is_dir ? 'Dossier' : 'Fichier', entry.is_dir ? '—' : entry.size])}/>
+        </> : <p>Données de stockage indisponibles.</p>)}
+        {tab==='security' && (canManageUsers ? <>
+          <h2>Comptes</h2>
+          <Table columns={['Identifiant','Rôle','Échecs','Verrouillé']} rows={users.map(u=>[u.username,u.role,u.failed_attempts,u.locked?'oui':'non'])}/>
+          <form className="auth-card" onSubmit={createUser} style={{marginTop:18,width:'100%',maxWidth:520}}>
+            <h3>Créer un compte</h3>
+            <label>Identifiant<input value={newUser} onChange={e=>setNewUser(e.target.value)} required/></label>
+            <label>Mot de passe<input type="password" value={newUserPassword} onChange={e=>setNewUserPassword(e.target.value)} required minLength={8}/></label>
+            <label>Rôle<select value={newUserRole} onChange={e=>setNewUserRole(e.target.value)}><option value="viewer">Viewer</option><option value="operator">Operator</option><option value="ai-agent">AI Agent</option><option value="admin">Admin</option></select></label>
+            <button disabled={submitting}>Créer</button>
+          </form>
+        </> : <p>Cette section nécessite un compte administrateur.</p>)}
+        <div hidden={tab !== 'ai'}><Assistant request={api}/></div>
+        {tab==='logs' && <pre className="logs">{logs || 'Aucune entrée du journal système.'}</pre>}
       </section>
     </main>
   );
 }
 
-function Metric({label,value,detail}:{label:string,value:string|number,detail:string}) {
-  return <article className="metric"><small>{label}</small><b>{value}</b><span>{detail}</span></article>;
+function Brand() {
+  return <div className="brand"><span className="mark"><Activity size={24}/></span><div><strong>NexOS</strong><small>Control</small></div></div>;
+}
+
+function Metric({icon: Icon,label,value,detail,progress}: {
+  icon: typeof Activity; label: string; value: string | number; detail: string; progress?: number | null;
+}) {
+  return <article className="metric"><div><span className="icon-tile"><Icon size={19}/></span><small>{label}</small></div>
+    <strong>{value}</strong><span>{detail}</span>
+    {progress != null && <progress aria-label="Mémoire utilisée" value={progress} max={100}/>}
+  </article>;
 }
 
 function Table({columns,rows,actions}: {columns:string[];rows:any[][];actions?:ReactElement[]}) {

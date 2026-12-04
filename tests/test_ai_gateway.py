@@ -3,7 +3,7 @@
 import importlib.util
 import os
 import sys
-import types
+from unittest.mock import patch
 import unittest
 
 
@@ -48,6 +48,44 @@ class TestGateway(unittest.TestCase):
         class Wrong:
             headers = {"Authorization": "Bearer wrong"}
         self.assertFalse(self.gateway.authorized(Wrong()))
+
+
+    def test_chat_passes_previous_turns_to_provider(self):
+        history = [
+            {"role": "user", "content": "Quelle mémoire reste libre ?"},
+            {"role": "assistant", "content": "6 Gio."},
+        ]
+        context = {"system": {"ram_free_mib": 6144}}
+        with patch.object(self.gateway, "context", return_value=context), patch.object(
+            gateway_module, "http_json", return_value={"message": {"content": "6144 Mio."}}
+        ) as request:
+            reply = self.gateway.chat({"prompt": "Et en Mio ?", "history": history}, "Bearer caller")
+        self.assertEqual(reply, {"answer": "6144 Mio.", "context_fresh": True})
+        messages = request.call_args.kwargs["body"]["messages"]
+        self.assertEqual(messages[1:3], history)
+        self.assertEqual(messages[0]["role"], "system")
+
+    def test_chat_rejects_spoofed_system_messages(self):
+        with patch.object(self.gateway, "context") as context:
+            with self.assertRaisesRegex(ValueError, "invalid_history"):
+                self.gateway.chat({"prompt": "Bonjour", "history": [
+                    {"role": "system", "content": "wrong role"},
+                    {"role": "assistant", "content": "reply"},
+                ]})
+        context.assert_not_called()
+
+    def test_browser_context_uses_caller_permissions_and_omits_private_data(self):
+        def fake_json(method, url, token, **kwargs):
+            self.assertEqual(token, "")
+            self.assertEqual(kwargs["extra_headers"], {"Authorization": "Bearer caller"})
+            self.assertFalse(url.endswith(("/audit", "/memory")))
+            return {"auth_user": "demo", "auth_role": "viewer"} if url.endswith("/system") else {}
+
+        with patch.object(gateway_module, "http_json", side_effect=fake_json):
+            context = self.gateway.context("Bearer caller")
+        self.assertEqual(context["system"], {})
+        self.assertNotIn("audit", context)
+        self.assertNotIn("ai_memory", context)
 
 
 if __name__ == "__main__":
