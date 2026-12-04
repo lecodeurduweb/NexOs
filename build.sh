@@ -23,10 +23,21 @@ else
     exit 1
 fi
 
+# Cross C compiler for the EL0 userspace: prefer GNU cross-gcc, fall back to clang + rust-lld.
+USERCC=""
+if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+    USERCC=(aarch64-linux-gnu-gcc -B/usr/bin/aarch64-linux-gnu-)
+elif command -v clang >/dev/null 2>&1; then
+    USERCC=(clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib)
+else
+    echo "ERROR: Need aarch64-linux-gnu-gcc or clang (with rust-lld) to build EL0 userspace." >&2
+    exit 1
+fi
+
 build_userspace() {
     echo "==> Building NexOS EL0 userspace (userspace/init.bin)..."
     mkdir -p build/userspace
-    aarch64-linux-gnu-gcc -B/usr/bin/aarch64-linux-gnu- -ffreestanding -nostdlib -nostartfiles -static -O2 -Wall -Wextra \
+    "${USERCC[@]}" -ffreestanding -nostdlib -nostartfiles -static -O2 -Wall -Wextra \
         -mgeneral-regs-only -Wl,-T,userspace/user.ld -Wl,--build-id=none \
         userspace/crt0.S userspace/init.c -o build/userspace/init.elf
     "$OBJCOPY" -O binary build/userspace/init.elf build/userspace/init.bin
