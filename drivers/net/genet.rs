@@ -1,6 +1,8 @@
 //! Raspberry Pi 4 (BCM2711) GENET v5 Gigabit Ethernet Driver.
 //!
-//! STATUS: COMPILÉ + TESTÉ PAR MOCK MMIO / NON TESTÉ SUR MATÉRIEL (QEMU 7.2 lacks `raspi4b`).
+//! STATUS: Compiled; deterministic MMIO mock only. The mock does not validate
+//! BCM2711 register behavior, DMA, PHY/link, or packet I/O; no Pi 4 hardware test
+//! has been performed (QEMU 7.2 lacks `raspi4b`).
 //! Discovered dynamically from DTB `compatible = "brcm,bcm2711-genet-v5"`.
 //! Enforces 32-bit DMA descriptor addresses (`alloc_frame_below(0x1_0000_0000)`)
 //! for BCM2711 peripheral DMA compatibility on 8 GiB boards.

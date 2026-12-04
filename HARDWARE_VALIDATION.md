@@ -7,17 +7,19 @@
 
 ## 1. État des pilotes Raspberry Pi 4 (BCM2711)
 
-| Composant | Fichier(s) | Implémentation | Validation QEMU | Validation Matériel Réel |
+| Composant | Fichier(s) | Implémentation | Contrôle automatisé / QEMU | Validation Matériel Réel |
 |---|---|---|---|---|
 | **Boot ARM64 & EL2→EL1** | `boot/entry.S` | Réelle | **PASS** (4 cœurs SMP) | **NOT TESTED** |
-| **GIC-400 / Timer ARM** | `drivers/gicv2.rs` | Réelle (GICv2) | **PASS** (GICv2 `virt`) | **NOT TESTED** |
-| **UART PL011 / Mini-UART** | `drivers/uart/` | Réelle (MMIO BCM2711) | **PASS** (PL011 QEMU) | **NOT TESTED** |
-| **EMMC2 (SD/microSD)** | `drivers/block/sd_emmc2.rs` | Réelle (MMIO) + Mock self-test | **PASS (Mock MMIO)** | **NOT TESTED** |
-| **GENET v5 (Ethernet GbE)** | `drivers/net/genet.rs` | Réelle (MMIO/DMA rings) + Mock self-test | **PASS (Mock MMIO)** | **NOT TESTED** |
-| **RNG200 (CSPRNG)** | `drivers/rng_bcm2711.rs` | Réelle (MMIO) + Mock self-test | **PASS (Mock MMIO)** | **NOT TESTED** |
+| **GIC-400 / Timer ARM** | `drivers/gicv2.rs`, `arch/arm64/timer.rs` | Registres matériels, IRQ/horloge découvertes via DTB | **PASS sur QEMU `virt` uniquement** (GICv2 et ticks génériques) | **NOT TESTED** |
+| **UART PL011 / Mini-UART** | `drivers/uart/`, `arch/arm64/boards/rpi4/mod.rs` | PL011/AUX MMIO; routage GPIO Pi 4 configuré au démarrage | **PASS PL011 sur QEMU `virt` uniquement**; routage GPIO/horloge BCM2711 non couvert | **NOT TESTED** |
+| **EMMC2 (SD/microSD)** | `drivers/block/sd_emmc2.rs` | Pilote MMIO + test de bus simulé | **PASS du mock seulement** (contrôle de flux simulé; aucun contrôleur/carte réel) | **NOT TESTED** |
+| **GENET v5 (Ethernet GbE)** | `drivers/net/genet.rs` | Pilote MMIO/DMA + test de ring simulé | **PASS du mock seulement** (pas de DMA, PHY ou trafic réseau matériel) | **NOT TESTED** |
+| **RNG200 (CSPRNG)** | `drivers/rng_bcm2711.rs` | MMIO + test simulé | **PASS du mock seulement** | **NOT TESTED** |
 | **USB (xHCI / VL805 PCIe)** | — | **NON IMPLÉMENTÉ** | — | **NOT TESTED** |
 
 > **Note USB** : Le Raspberry Pi 4 Model B utilise un contrôleur **VIA Labs VL805 xHCI** connecté via **PCIe Gen2** sur le BCM2711. Aucun pilote PCIe ni xHCI n'est encore implémenté dans NexOS. L'USB est donc explicitement classé **NON IMPLÉMENTÉ**.
+
+> **Interprétation des contrôles** : les tests MMIO/bus mockés manipulent de la mémoire simulée et ne prouvent ni le décodage MMIO BCM2711, ni le séquencement électrique, ni les transferts DMA ou la communication avec une carte SD/PHY. Les vérifications QEMU `virt` de l'UART et du timer utilisent le matériel virtuel de QEMU, pas le routage UART, le contrôleur EMMC2 ni GENET du Pi 4. Aucun test physique n'a été exécuté.
 
 ---
 

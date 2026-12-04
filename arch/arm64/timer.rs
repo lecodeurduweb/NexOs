@@ -1,6 +1,8 @@
 //! ARM Generic Timer (CNTP_*_EL0) periodic tick driver.
 //!
 //! Uses the Non-Secure Physical Timer (INTID discovered from DTB, typically 30).
+//! The generic timer path is exercised on QEMU `virt`; BCM2711 timer delivery
+//! and timing have not been validated on Raspberry Pi 4 hardware.
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};

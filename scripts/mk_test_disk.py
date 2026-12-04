@@ -2,12 +2,13 @@
 """Generate a 16 MiB raw disk image with GPT partition table + FAT32 partition 1."""
 
 import os
+import argparse
 import struct
 import sys
 import zlib
 
 
-def make_fat32_partition(num_sectors: int) -> bytearray:
+def make_fat32_partition(num_sectors: int, model_path: str | None = None) -> bytearray:
     buf = bytearray(num_sectors * 512)
     bytes_per_sector = 512
     sectors_per_cluster = 8  # 4 KiB clusters
@@ -52,9 +53,17 @@ def make_fat32_partition(num_sectors: int) -> bytearray:
         sys.path.insert(0, script_dir)
     from mk_test_model import build_bad_gguf_stub, build_corrupt_nxm_bytes, build_nxm_bytes
 
+    model_payload = build_nxm_bytes()
+    if model_path is not None:
+        from convert_to_nxm import verify_nxm_file
+
+        with open(model_path, "rb") as model_file:
+            model_payload = model_file.read()
+        verify_nxm_file(model_path)
+
     files = [
         (b"HELLO   TXT", b"Hello from VirtIO-BLK GPT FAT32 on NexOS!\n"),
-        (b"MODEL   NXM", build_nxm_bytes()),
+        (b"MODEL   NXM", model_payload),
         (b"CORRUPT NXM", build_corrupt_nxm_bytes()),
         (b"BAD     GGF", build_bad_gguf_stub()),
     ]
@@ -68,10 +77,13 @@ def make_fat32_partition(num_sectors: int) -> bytearray:
     cluster_size = sectors_per_cluster * bytes_per_sector  # 4096 bytes
     next_cluster = 3
     root_off = data_start_lba * 512
+    data_cluster_count = (num_sectors - data_start_lba) // sectors_per_cluster
 
     for idx, (dos_name, payload) in enumerate(files):
         n_clusters = max(1, (len(payload) + cluster_size - 1) // cluster_size)
         first_cluster = next_cluster
+        if first_cluster + n_clusters > data_cluster_count + 2:
+            raise ValueError(f"{dos_name.decode('ascii')} does not fit in the FAT32 test partition")
         for c_idx in range(n_clusters):
             cur_c = first_cluster + c_idx
             nxt = (cur_c + 1) if (c_idx + 1 < n_clusters) else 0x0FFFFFFF
@@ -96,8 +108,12 @@ def make_fat32_partition(num_sectors: int) -> bytearray:
     return buf
 
 
-def build_gpt_disk(out_path: str) -> None:
-    total_sectors = 32768  # 16 MiB
+def build_gpt_disk(
+    out_path: str,
+    model_path: str | None = None,
+    size_mib: int = 16,
+) -> None:
+    total_sectors = size_mib * 1024 * 1024 // 512
     part_start = 2048
     part_sectors = total_sectors - 2048 - 64
     part_last = part_start + part_sectors - 1
@@ -146,7 +162,7 @@ def build_gpt_disk(out_path: str) -> None:
     disk[512:1024] = hdr
 
     # Write FAT32 partition into LBA part_start
-    fat_part = make_fat32_partition(part_sectors)
+    fat_part = make_fat32_partition(part_sectors, model_path)
     disk[part_start * 512 : part_start * 512 + len(fat_part)] = fat_part
 
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
@@ -156,5 +172,11 @@ def build_gpt_disk(out_path: str) -> None:
 
 
 if __name__ == "__main__":
-    target = sys.argv[1] if len(sys.argv) > 1 else "build/test_disk.img"
-    build_gpt_disk(target)
+    parser = argparse.ArgumentParser(description="Create NexOS GPT + FAT32 test disk")
+    parser.add_argument("target", nargs="?", default="build/test_disk.img")
+    parser.add_argument("model", nargs="?", default=None)
+    parser.add_argument("--size-mib", type=int, default=16)
+    args = parser.parse_args()
+    if args.size_mib < 16:
+        parser.error("--size-mib must be at least 16")
+    build_gpt_disk(args.target, args.model, args.size_mib)

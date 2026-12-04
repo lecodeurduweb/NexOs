@@ -27,14 +27,14 @@ def http_req(url, method="GET", headers=None, data=None):
         return e.code, e.read().decode("utf-8", errors="replace")
 
 
-def https_req(url, method="GET", headers=None, data=None):
+def https_req(url, method="GET", headers=None, data=None, timeout=6.0):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     req = urllib.request.Request(url, method=method, headers=headers or {}, data=data)
     try:
-        with urllib.request.urlopen(req, timeout=6.0, context=ctx) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", errors="replace")
@@ -78,8 +78,8 @@ def basic_auth(user, pw):
 
 def wait_for_markers(fd, markers, timeout=45.0):
     buf = b""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         r, _, _ = select.select([fd], [], [], 0.1)
         if r:
             try:
@@ -95,29 +95,42 @@ def wait_for_markers(fd, markers, timeout=45.0):
 
 
 def main():
-    # Start from a clean unprovisioned FAT32 disk image
-    subprocess.run(["python3", "scripts/mk_test_disk.py"], check=True)
+    real_model_test = os.environ.get("NEXOS_REAL_MODEL_TEST") == "1"
+    qwen_model_test = os.environ.get("NEXOS_QWEN_MODEL_TEST") == "1"
+    startup_timeout = 300.0 if qwen_model_test else 45.0
+    inference_timeout = 900.0 if qwen_model_test else 6.0
+    if not real_model_test:
+        subprocess.run(["python3", "scripts/mk_test_disk.py"], check=True)
+    else:
+        assert os.path.isfile("build/test_disk.img"), "Expected the pretrained-model FAT32 disk"
+        print("[REAL MODEL] using externally verified pretrained model disk")
 
     master, slave = pty.openpty()
     proc = subprocess.Popen(["./run.sh"], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
     os.close(slave)
 
     try:
+        startup_started = time.monotonic()
         buf = wait_for_markers(
             master,
             [
                 b"HTTP/1.1 Admin server listening on TCP :80",
                 b"HTTPS TLS 1.3 Admin server listening on TCP :443",
             ],
-            timeout=45.0,
+            timeout=startup_timeout,
         )
+        startup_elapsed = time.monotonic() - startup_started
         uart_text = buf.decode("utf-8", errors="replace")
         assert b"HTTP/1.1 Admin server listening on TCP :80" in buf, (
-            f"Web admin HTTP :80 did not start!\n--- UART ---\n{uart_text}"
+            f"Web admin HTTP :80 did not start after {startup_elapsed:.1f}s "
+            f"(QEMU exit code: {proc.poll()})!\n--- UART ---\n{uart_text}"
         )
         assert b"HTTPS TLS 1.3 Admin server listening on TCP :443" in buf, (
-            f"Web admin HTTPS :443 did not start!\n--- UART ---\n{uart_text}"
+            f"Web admin HTTPS :443 did not start after {startup_elapsed:.1f}s "
+            f"(QEMU exit code: {proc.poll()})!\n--- UART ---\n{uart_text}"
         )
+        if real_model_test:
+            print(f"[REAL MODEL BOOT] admin listeners ready in {startup_elapsed:.1f}s")
         time.sleep(0.25)
 
         m = re.search(r"one-time setup token=([0-9a-f]{24})", uart_text)
@@ -303,6 +316,8 @@ def main():
         assert code == 200
         ai_st = json.loads(body)
         assert ai_st["initialized"] is True and ai_st["neon_verified"] is True and ai_st["model_loaded"] is True
+        if real_model_test:
+            print("[REAL MODEL STATUS] " + json.dumps(ai_st, sort_keys=True))
 
         code, body = https_req(f"{sbase}/api/v1/ai/agents", headers=bearer)
         assert code == 200
@@ -318,15 +333,118 @@ def main():
         diagnosis = json.loads(body)
         assert diagnosis["agent"] == "memory" and "pa_bits" in diagnosis["observation"]
 
+        chat_prompt = "What is a computer? Answer briefly." if qwen_model_test else (
+            "Once upon a time" if real_model_test else "nexos status"
+        )
         code, body = https_req(
             f"{sbase}/api/v1/ai/chat",
             method="POST",
             headers=bearer,
-            data=json.dumps({"prompt": "check network"}).encode(),
+            timeout=inference_timeout,
+            data=json.dumps(
+                {
+                    "prompt": chat_prompt,
+                    "max_tokens": 8 if qwen_model_test else 24 if real_model_test else 1,
+                }
+            ).encode(),
         )
         assert code == 200
         chat = json.loads(body)
-        assert chat["agent"] == "network" and chat["llm_required_for_natural_language"] is True
+        assert chat["mode"] == "model_inference"
+        if real_model_test:
+            min_generated = 1 if qwen_model_test else 2
+            assert chat["generated_tokens"] >= min_generated and chat["output"].strip()
+            assert "arm64 neon q8 inference engine active" not in chat["output"].lower()
+            print(
+                "[REAL MODEL GENERATION] "
+                + json.dumps(
+                    {
+                        "generated_tokens": chat["generated_tokens"],
+                        "output": chat["output"],
+                        "elapsed_ms": chat.get("elapsed_ms"),
+                    },
+                    ensure_ascii=True,
+                )
+            )
+        if qwen_model_test:
+            assert "computer" in chat["output"].lower(), (
+                f"Qwen did not follow the one-word instruction: {chat['output']!r}"
+            )
+        else:
+            if not real_model_test:
+                assert chat["generated_tokens"] == 1 and chat["output"].startswith(" arm64")
+        conversation_id = chat["conversation_id"]
+
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/chat",
+            method="POST",
+            headers=bearer,
+            timeout=inference_timeout,
+            data=json.dumps(
+                {
+                    "prompt": (
+                        "What is it?"
+                        if qwen_model_test
+                        else "status"
+                    ),
+                    "conversation_id": conversation_id,
+                    "max_tokens": 4 if qwen_model_test else 8,
+                }
+            ).encode(),
+        )
+        assert code == 200
+        followup = json.loads(body)
+        assert followup["conversation_id"] == conversation_id
+        assert followup["mode"] == "model_inference" and followup["generated_tokens"] > 0
+        if real_model_test:
+            assert followup["output"].strip()
+        if qwen_model_test:
+            print(
+                "[REAL QWEN FOLLOW-UP] "
+                + json.dumps(
+                    {
+                        "generated_tokens": followup["generated_tokens"],
+                        "output": followup["output"],
+                        "elapsed_ms": followup.get("elapsed_ms"),
+                    },
+                    ensure_ascii=True,
+                )
+            )
+            assert "computer" in followup["output"].lower(), (
+                f"Qwen follow-up did not use the prior answer: {followup['output']!r}"
+            )
+
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/chat",
+            method="POST",
+            headers=bearer,
+            data=json.dumps({"prompt": "status", "max_tokens": -1}).encode(),
+        )
+        assert code == 400 and json.loads(body)["error"] == "invalid_max_tokens"
+
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/chat",
+            method="POST",
+            headers=bearer,
+            data=json.dumps(
+                {"prompt": "?", **({"max_tokens": 1} if qwen_model_test else {})}
+            ).encode(),
+            timeout=inference_timeout,
+        )
+        if real_model_test:
+            short_chat = json.loads(body)
+            assert code == 200 and short_chat["mode"] == "model_inference"
+            assert short_chat["generated_tokens"] > 0
+        else:
+            assert code == 422 and json.loads(body)["error"] == "unsupported_input"
+
+        code, _ = https_req(
+            f"{sbase}/api/v1/ai/chat",
+            method="POST",
+            headers=bearer,
+            data=json.dumps({"prompt": "x" * 1025}).encode(),
+        )
+        assert code == 400
 
         code, body = https_req(f"{sbase}/api/v1/ai/memory", headers=bearer)
         assert code == 200
@@ -350,26 +468,84 @@ def main():
         repair_result = json.loads(body)
         assert repair_result["verified"] is True
 
-        code, body = https_req(f"{sbase}/api/v1/ai/infer?prompt=nexos%20status", method="POST", headers=bearer)
+        infer_max_tokens = "&max_tokens=1" if qwen_model_test else ""
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/infer?prompt=nexos%20status{infer_max_tokens}",
+            method="POST",
+            headers=bearer,
+            timeout=inference_timeout,
+        )
         assert code == 200
         ai_inf = json.loads(body)
-        assert "arm64 neon q8 inference engine active" in ai_inf["output"]
+        if real_model_test:
+            assert ai_inf["output"].strip()
+            print(
+                "[REAL MODEL INFER] "
+                + json.dumps(
+                    {
+                        "output": ai_inf["output"],
+                        "elapsed_ms": ai_inf.get("elapsed_ms"),
+                    },
+                    ensure_ascii=True,
+                )
+            )
+        else:
+            assert "arm64 neon q8 inference engine active" in ai_inf["output"]
 
-        code, body = https_req(f"{sbase}/api/v1/ai/bench", method="POST", headers=bearer)
+        bench_max_tokens = "?max_tokens=4" if qwen_model_test else ""
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/bench{bench_max_tokens}",
+            method="POST",
+            headers=bearer,
+            timeout=inference_timeout,
+        )
         assert code == 200
         ai_b = json.loads(body)
         assert ai_b["kernel"] == "NEON_Q8_0" and ai_b["tokens_per_sec_x100"] > 0
 
         code, _ = https_req(f"{sbase}/api/v1/ai/unload", method="POST", headers=basic_auth("view1", view_pw))
         assert code == 403
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/load?path=/disk/BAD.GGF",
+            method="POST",
+            headers=bearer,
+        )
+        assert code == 400 and "GGUF" in body, f"Expected GGUF rejection, got {code}: {body}"
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/load?path=/disk/CORRUPT.NXM",
+            method="POST",
+            headers=bearer,
+        )
+        assert code == 400 and "CRC-32" in body, f"Expected CRC-32 rejection, got {code}: {body}"
+        code, body = https_req(f"{sbase}/api/v1/ai", headers=bearer)
+        assert code == 200 and json.loads(body)["model_loaded"] is True
+        required_model_bytes = json.loads(body)["model_ram_bytes"]
         code, body = https_req(f"{sbase}/api/v1/ai/unload", method="POST", headers=bearer)
         assert code == 200 and json.loads(body)["was_loaded"] is True
-        code, body = https_req(f"{sbase}/api/v1/ai/load?path=/disk/BAD.GGF", method="POST", headers=bearer)
-        assert code == 400 and "GGUF" in body
-        code, body = https_req(f"{sbase}/api/v1/ai/load?path=/disk/CORRUPT.NXM", method="POST", headers=bearer)
-        assert code == 400 and "CRC-32" in body, f"Expected CRC-32 rejection, got {code}: {body}"
-        code, body = https_req(f"{sbase}/api/v1/ai/load?path=/disk/MODEL.NXM", method="POST", headers=bearer)
-        assert code == 200 and json.loads(body)["loaded"] is True
+        code, body = https_req(f"{sbase}/api/v1/ai", headers=bearer)
+        assert code == 200
+        available_after_unload = json.loads(body)["active_budget_bytes"]
+        assert available_after_unload >= required_model_bytes, (
+            "AI budget did not account for reusable arena pages after unload: "
+            f"{available_after_unload} < {required_model_bytes}"
+        )
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/chat",
+            method="POST",
+            headers=bearer,
+            data=json.dumps({"prompt": "nexos status"}).encode(),
+        )
+        assert code == 503 and json.loads(body)["error"] == "model_unavailable"
+        code, body = https_req(
+            f"{sbase}/api/v1/ai/load?path=/disk/MODEL.NXM",
+            method="POST",
+            headers=bearer,
+            timeout=inference_timeout,
+        )
+        reload_result = json.loads(body)
+        assert code == 200 and reload_result["loaded"] is True, (
+            f"Real model reload failed: HTTP {code}: {body}"
+        )
 
         # 10. Users CRUD + 5-failure lockout (429) + /api/v1/audit
         audit_pw = "Aud-" + secrets.token_hex(6)
@@ -402,17 +578,24 @@ def main():
     proc2 = subprocess.Popen(["./run.sh"], stdin=slave2, stdout=slave2, stderr=slave2, close_fds=True)
     os.close(slave2)
     try:
+        reboot_started = time.monotonic()
         buf2 = wait_for_markers(
             master2,
             [
                 b"HTTP/1.1 Admin server listening on TCP :80",
                 b"HTTPS TLS 1.3 Admin server listening on TCP :443",
             ],
-            timeout=45.0,
+            timeout=startup_timeout,
         )
+        reboot_elapsed = time.monotonic() - reboot_started
         uart2 = buf2.decode("utf-8", errors="replace")
+        assert b"HTTP/1.1 Admin server listening on TCP :80" in buf2, (
+            f"Rebooted QEMU did not start HTTP after {reboot_elapsed:.1f}s "
+            f"(QEMU exit code: {proc2.poll()})!\n--- UART ---\n{uart2}"
+        )
         assert b"HTTPS TLS 1.3 Admin server listening on TCP :443" in buf2, (
-            f"Rebooted QEMU did not start HTTPS!\n--- UART ---\n{uart2}"
+            f"Rebooted QEMU did not start HTTPS after {reboot_elapsed:.1f}s "
+            f"(QEMU exit code: {proc2.poll()})!\n--- UART ---\n{uart2}"
         )
         time.sleep(0.25)
         assert "db_loaded=true" in uart2, f"Expected db_loaded=true on reboot!\n{uart2}"

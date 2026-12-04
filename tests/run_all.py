@@ -55,6 +55,7 @@ print("RPi4 SD MBR + FAT32 layout verified (KERNEL8.IMG, CONFIG.TXT, CMDLINE.TXT
 '""",
     )
     run_step("2. Create GPT + FAT32 test disk image", "python3 scripts/mk_test_disk.py build/test_disk.img")
+    run_step("2a. Repeat FAT32/VirtIO writeback sync across QEMU boots", "python3 scripts/test_fat32_sync.py")
     run_step(
         "2b. Verify convert_to_nxm.py Offline Converter + CRC-32 Verification",
         """python3 -c '
@@ -81,14 +82,20 @@ with tempfile.TemporaryDirectory() as td:
     # Also test llama2.c raw binary conversion
     l2p = os.path.join(td, "l2c.bin")
     l2_out = os.path.join(td, "l2c.nxm")
+    tokp = os.path.join(td, "tokenizer.json")
+    with open(tokp, "w") as f: json.dump([["<pad>", -10.0], ["<bos>", -10.0], ["<eos>", -10.0], ["ok", 1.0]], f)
     hdr = struct.pack("<7i", 32, 64, 1, 2, 2, 4, 16)
     n_f = (4 * 32) + 32 + 4 * (32 * 32) + 32 + 2 * (64 * 32) + (32 * 64) + 32
     with open(l2p, "wb") as f: f.write(hdr + struct.pack(f"<{n_f}f", *([0.05] * n_f)))
-    subprocess.run(["python3", "scripts/convert_to_nxm.py", "-i", l2p, "-o", l2_out, "--format", "llama2c"], check=True)
+    subprocess.run(["python3", "scripts/convert_to_nxm.py", "-i", l2p, "-o", l2_out, "--format", "llama2c", "--tokenizer", tokp], check=True)
     vout2 = subprocess.check_output(["python3", "scripts/convert_to_nxm.py", "--verify", l2_out], text=True)
     assert json.loads(vout2)["crc32_verified"] is True
 print("convert_to_nxm.py (JSON + llama2.c + CRC-32 --verify) passed!")
 '""",
+    )
+    run_step(
+        "2c. Test NXM v1/v2 Packing, BPE Metadata, and QKV Bias Validation",
+        "PYTHONPATH=. python3 tests/test_nxm_converter.py",
     )
     run_step(
         "3. Stage 1-10 & 12-14 UART Boot, CSPRNG, MMU, Sched, EL0, VFS/FAT32, CORRUPT.NXM, RBAC, Watchdog",
@@ -127,7 +134,7 @@ assert "SMP 4-core concurrency verified" in txt
 assert "IPC channel self-test OK" in txt
 assert "BlockCache verified" in txt
 assert "[mock] BCM2711 EMMC2 MMIO self-test OK" in txt
-assert "[mock] BCM2711 GENET v5 MMIO ring & MAC self-test OK" in txt
+assert "[mock] BCM2711 GENET v5 MMIO ring & MAC self-test OK" in txt, f"Missing GENET self-test marker. QEMU UART output:\\n{txt[-8000:]}"
 assert "IPv6 link-local & ICMPv6 self-test OK" in txt
 assert "TLS 1.3 crypto self-test OK" in txt
 assert "[EL0-probe] Syscall EFAULT & W^X checks OK." in txt
@@ -136,7 +143,8 @@ assert "el0-probe" not in txt.split("nexos# info")[1].split("nexos# devs")[0], "
 assert "FAT32 write+readback+mkdir/rm+sync verified" in txt
 assert "Stage 12 verified" in txt
 assert "AArch64 NEON SIMD kernels verified" in txt
-assert "Auto-loaded model: /disk/MODEL.NXM" in txt
+assert "Dedicated AI arena self-test passed" in txt, "AI arena allocation/saturation self-test failed!"
+assert "Auto-loaded model: /disk/MODEL.NXM" in txt, f"AI model auto-load missing. QEMU UART output:\\n{txt}"
 assert "NexOS 0.1.0 aarch64 headless-server (userspace EL0)" in txt
 assert "mmaptest OK" in txt
 assert "ipctest OK: hello-ipc-el0" in txt

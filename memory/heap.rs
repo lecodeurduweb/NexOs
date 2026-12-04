@@ -61,8 +61,19 @@ impl LinkedListHeap {
     }
 
     #[inline]
-    fn align_up(addr: usize, align: usize) -> usize {
-        (addr + align - 1) & !(align - 1)
+    fn align_up(addr: usize, align: usize) -> Option<usize> {
+        addr.checked_add(align - 1)
+            .map(|value| value & !(align - 1))
+    }
+
+    fn growth_bytes(min_bytes: usize, total_bytes: usize) -> Option<usize> {
+        let rounded_min = min_bytes.checked_add(PAGE_SIZE - 1)?;
+        let pages_needed = (rounded_min / PAGE_SIZE).max(16);
+        let add_bytes = pages_needed.checked_mul(PAGE_SIZE)?;
+        if total_bytes.checked_add(add_bytes)? > MAX_HEAP_BYTES {
+            return None;
+        }
+        Some(add_bytes)
     }
 
     unsafe fn insert_free_block(&mut self, addr: usize, size: usize) {
@@ -104,11 +115,10 @@ impl LinkedListHeap {
     }
 
     unsafe fn grow(&mut self, min_bytes: usize) -> bool {
-        let pages_needed = ((min_bytes + PAGE_SIZE - 1) / PAGE_SIZE).max(16);
-        let add_bytes = pages_needed * PAGE_SIZE;
-        if self.total_bytes + add_bytes > MAX_HEAP_BYTES {
+        let Some(add_bytes) = Self::growth_bytes(min_bytes, self.total_bytes) else {
             return false;
-        }
+        };
+        let pages_needed = add_bytes / PAGE_SIZE;
 
         let region_start = self.mapped_end;
         let l0 = mmu::kernel_l0_paddr();
@@ -140,9 +150,19 @@ impl LinkedListHeap {
         if !self.initialized {
             return null_mut();
         }
-        let align = layout.align().max(core::mem::align_of::<AllocHeader>()).max(16);
+        let align = layout
+            .align()
+            .max(core::mem::align_of::<AllocHeader>())
+            .max(16);
         let req_size = layout.size().max(1);
         let header_size = core::mem::size_of::<AllocHeader>();
+        let Some(grow_size) = req_size
+            .checked_add(align)
+            .and_then(|size| size.checked_add(header_size))
+            .and_then(|size| size.checked_add(PAGE_SIZE))
+        else {
+            return null_mut();
+        };
 
         for _attempt in 0..2 {
             let mut prev: *mut FreeBlock = null_mut();
@@ -152,12 +172,27 @@ impl LinkedListHeap {
                 let block_addr = curr as usize;
                 let block_size = (*curr).size;
 
-                let payload_addr = Self::align_up(block_addr + header_size, align);
+                let Some(payload_addr) = block_addr
+                    .checked_add(header_size)
+                    .and_then(|addr| Self::align_up(addr, align))
+                else {
+                    return null_mut();
+                };
                 let header_addr = payload_addr - header_size;
-                let total_end = Self::align_up(payload_addr + req_size, 16);
-                let needed_from_block = total_end - block_addr;
+                let Some(total_end) = payload_addr
+                    .checked_add(req_size)
+                    .and_then(|addr| Self::align_up(addr, 16))
+                else {
+                    return null_mut();
+                };
+                let Some(needed_from_block) = total_end.checked_sub(block_addr) else {
+                    return null_mut();
+                };
+                let Some(block_end) = block_addr.checked_add(block_size) else {
+                    return null_mut();
+                };
 
-                if needed_from_block <= block_size {
+                if needed_from_block <= block_size && total_end <= block_end {
                     // Remove curr from free list
                     let next = (*curr).next;
                     if prev.is_null() {
@@ -180,7 +215,7 @@ impl LinkedListHeap {
                         block_addr
                     };
                     let alloc_size = total_end - alloc_start;
-                    let tail_slack = (block_addr + block_size) - total_end;
+                    let tail_slack = block_end - total_end;
                     let final_block_size = if tail_slack >= core::mem::size_of::<FreeBlock>() {
                         self.insert_free_block(total_end, tail_slack);
                         alloc_size
@@ -200,7 +235,7 @@ impl LinkedListHeap {
             }
 
             // Need more virtual/physical backing
-            if !self.grow(req_size + align + header_size + PAGE_SIZE) {
+            if !self.grow(grow_size) {
                 break;
             }
         }
@@ -251,23 +286,43 @@ pub fn init() -> Result<(), &'static str> {
         return Err("Cannot initialize heap before MMU");
     }
 
+    let mut guard = KERNEL_HEAP.inner.lock();
+    if guard.initialized {
+        return Err("Kernel heap is already initialized");
+    }
+
     let initial_bytes = INITIAL_HEAP_PAGES * PAGE_SIZE;
+    let mut mapped_pages = 0usize;
     for i in 0..INITIAL_HEAP_PAGES {
         let va = KERNEL_HEAP_VA_BASE + (i * PAGE_SIZE) as u64;
-        let pa = phys::alloc_frame().ok_or("Out of physical memory during heap init")?;
-        mmu::map_page_4k(l0, va, pa, MemAttr::NormalRw)?;
+        let Some(pa) = phys::alloc_frame() else {
+            let cleanup_failed = rollback_heap_mappings(l0, mapped_pages);
+            return Err(if cleanup_failed {
+                "Out of physical memory during heap init; rollback incomplete"
+            } else {
+                "Out of physical memory during heap init"
+            });
+        };
+        if let Err(error) = mmu::map_page_4k(l0, va, pa, MemAttr::NormalRw) {
+            let current_frame_cleanup_failed = phys::free_frame(pa).is_err();
+            let previous_mapping_cleanup_failed = rollback_heap_mappings(l0, mapped_pages);
+            return Err(if current_frame_cleanup_failed || previous_mapping_cleanup_failed {
+                "Heap mapping failed; rollback incomplete"
+            } else {
+                error
+            });
+        }
+        mapped_pages += 1;
     }
     mmu::invalidate_tlb_all();
 
-    {
-        let mut guard = KERNEL_HEAP.inner.lock();
-        guard.initialized = true;
-        guard.mapped_end = KERNEL_HEAP_VA_BASE as usize + initial_bytes;
-        guard.total_bytes = initial_bytes;
-        unsafe {
-            guard.insert_free_block(KERNEL_HEAP_VA_BASE as usize, initial_bytes);
-        }
+    guard.initialized = true;
+    guard.mapped_end = KERNEL_HEAP_VA_BASE as usize + initial_bytes;
+    guard.total_bytes = initial_bytes;
+    unsafe {
+        guard.insert_free_block(KERNEL_HEAP_VA_BASE as usize, initial_bytes);
     }
+    drop(guard);
 
     klog!(
         LogLevel::Info,
@@ -278,6 +333,34 @@ pub fn init() -> Result<(), &'static str> {
         MAX_HEAP_BYTES / (1024 * 1024)
     );
 
+    Ok(())
+}
+
+fn rollback_heap_mappings(l0: u64, mapped_pages: usize) -> bool {
+    let mut cleanup_failed = false;
+    for page in 0..mapped_pages {
+        let va = KERNEL_HEAP_VA_BASE + (page * PAGE_SIZE) as u64;
+        match mmu::unmap_page_4k(l0, va) {
+            Ok(Some(pa)) => {
+                if phys::free_frame(pa).is_err() {
+                    cleanup_failed = true;
+                }
+            }
+            Ok(None) | Err(_) => cleanup_failed = true,
+        }
+    }
+    mmu::invalidate_tlb_all();
+    cleanup_failed
+}
+
+/// Check the heap's checked alignment and growth arithmetic without changing allocator state.
+pub fn self_test() -> Result<(), &'static str> {
+    if LinkedListHeap::align_up(usize::MAX, 16).is_some() {
+        return Err("Heap alignment overflow was not rejected");
+    }
+    if LinkedListHeap::growth_bytes(usize::MAX, INITIAL_HEAP_PAGES * PAGE_SIZE).is_some() {
+        return Err("Heap growth overflow was not rejected");
+    }
     Ok(())
 }
 
