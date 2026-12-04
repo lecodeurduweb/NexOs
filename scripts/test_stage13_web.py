@@ -519,8 +519,16 @@ def main():
         assert code == 400 and "CRC-32" in body, f"Expected CRC-32 rejection, got {code}: {body}"
         code, body = https_req(f"{sbase}/api/v1/ai", headers=bearer)
         assert code == 200 and json.loads(body)["model_loaded"] is True
+        required_model_bytes = json.loads(body)["model_ram_bytes"]
         code, body = https_req(f"{sbase}/api/v1/ai/unload", method="POST", headers=bearer)
         assert code == 200 and json.loads(body)["was_loaded"] is True
+        code, body = https_req(f"{sbase}/api/v1/ai", headers=bearer)
+        assert code == 200
+        available_after_unload = json.loads(body)["active_budget_bytes"]
+        assert available_after_unload >= required_model_bytes, (
+            "AI budget did not account for reusable arena pages after unload: "
+            f"{available_after_unload} < {required_model_bytes}"
+        )
         code, body = https_req(
             f"{sbase}/api/v1/ai/chat",
             method="POST",

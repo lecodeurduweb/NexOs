@@ -292,7 +292,8 @@ pub fn effective_budget_bytes(configured_ceiling: usize) -> usize {
         .saturating_sub(arena.used_bytes);
     let phys_cap = arena
         .physical_free_bytes
-        .saturating_sub(arena.physical_reserve_bytes);
+        .saturating_sub(arena.physical_reserve_bytes)
+        .saturating_add(arena.free_bytes);
     configured_ceiling.min(phys_cap).min(arena_cap)
 }
 
