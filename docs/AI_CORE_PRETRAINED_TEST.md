@@ -60,11 +60,11 @@ python3 scripts/test_real_qwen_model.py
 The full-size Qwen boot permits up to 300 seconds for its 557,883,516-byte NXM
 to be streamed, integrity-checked, and loaded in QEMU before asserting that the
 admin listeners are ready. Its chat and follow-up inference requests also have
-a 1,800-second timeout for the real model's long context prefill; the smaller
+a 600-second timeout for the real model's long context prefill; the smaller
 fixtures retain their 6-second request bound and 45-second startup bound. To
 keep full-model QEMU inference bounded, the
 Qwen test checks a concise factual answer and a context-dependent follow-up,
-allowing up to 8 generated tokens for the first answer and 4 for the follow-up,
+allowing up to 8 generated tokens for the first answer and 2 for the follow-up,
 then exercises single-token inference and the minimum benchmark. These limits
 do not skip model-load, conversation, or persistence assertions; all requests
 still use the real weights and tokenizer.

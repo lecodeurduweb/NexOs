@@ -98,7 +98,7 @@ def main():
     real_model_test = os.environ.get("NEXOS_REAL_MODEL_TEST") == "1"
     qwen_model_test = os.environ.get("NEXOS_QWEN_MODEL_TEST") == "1"
     startup_timeout = 300.0 if qwen_model_test else 45.0
-    inference_timeout = 1800.0 if qwen_model_test else 6.0
+    inference_timeout = 600.0 if qwen_model_test else 6.0
     if not real_model_test:
         subprocess.run(["python3", "scripts/mk_test_disk.py"], check=True)
     else:
@@ -383,12 +383,12 @@ def main():
             data=json.dumps(
                 {
                     "prompt": (
-                        "What did you describe?"
+                        "What is it?"
                         if qwen_model_test
                         else "status"
                     ),
                     "conversation_id": conversation_id,
-                    "max_tokens": 4 if qwen_model_test else 8,
+                    "max_tokens": 2 if qwen_model_test else 8,
                 }
             ).encode(),
         )
@@ -399,6 +399,17 @@ def main():
         if real_model_test:
             assert followup["output"].strip()
         if qwen_model_test:
+            print(
+                "[REAL QWEN FOLLOW-UP] "
+                + json.dumps(
+                    {
+                        "generated_tokens": followup["generated_tokens"],
+                        "output": followup["output"],
+                        "elapsed_ms": followup.get("elapsed_ms"),
+                    },
+                    ensure_ascii=True,
+                )
+            )
             assert "computer" in followup["output"].lower(), (
                 f"Qwen follow-up did not use the prior answer: {followup['output']!r}"
             )
