@@ -69,3 +69,38 @@ inscrit dans celui-ci. Le certificat intégré est régénéré au démarrage.
 Sous QEMU, pour un essai local, utiliser `NEXOS_URL=http://127.0.0.1:18080`
 avec la redirection HTTP active. Pour un accès à distance, garder l’écoute sur localhost et passer par un tunnel SSH ou un
 reverse proxy HTTPS. Le jeton de la passerelle protège ses routes d’intégration.
+
+### Sources Web et vitesse de l’assistant
+
+Pour autoriser certaines sources publiques, exporter par exemple
+`NEXOS_AI_WEB_HOSTS=www.raspberrypi.com,docs.python.org` avant de lancer la
+console. Dans l’assistant, joindre une adresse HTTPS depuis un domaine autorisé.
+La requête Web contient l’adresse seule. L’extrait sert de référence pour la
+réponse et les poids du modèle restent inchangés. Le mode local fonctionne
+aussi lorsque la liste de domaines est vide.
+
+Pour mesurer la vitesse sur ta propre machine :
+
+```bash
+~/nexos-control-venv/bin/python scripts/benchmark_local_ai.py \
+  /chemin/qwen2.5-1.5b-instruct-q4_k_m.gguf --threads 2
+```
+
+Le script mesure le chargement, le temps au premier texte et les jetons par
+seconde. Le réglage `--model-threads` permet d’utiliser le nombre de threads
+qui donne les meilleurs résultats sur la machine.
+
+Pour construire une application EL0 ou préparer une image après une
+modification du système, voir le [guide de déploiement](docs/INSTALLATION.md).
+
+Mesure de référence sur la machine de développement, limitée à deux cœurs
+CPU, avec Qwen2.5 1.5B Q4_K_M et trois mesures à chaud de 96 jetons.
+
+| Threads | Débit médian | Temps médian au premier texte |
+| --- | ---: | ---: |
+| 1 | 14,86 jetons/s | 1,09 s |
+| 2 | 20,51 jetons/s | 1,04 s |
+| 3 | 15,42 jetons/s | 1,15 s |
+
+Ces chiffres mesurent le modèle. Le temps total dans la console inclut
+la télémétrie NexOS et, lorsqu’une source est jointe, son téléchargement.

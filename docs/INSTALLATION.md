@@ -31,3 +31,39 @@ Paramètres par défaut de `./run.sh` :
    cp build/rpi4/config.txt  /mnt/sd/config.txt
    ```
 4. Optionnel : copier un modèle `.nxm` v1 à la racine FAT32 sous le nom `MODEL.NXM` (chargement automatique au démarrage lorsque `/disk` est monté).
+
+## 3. Intégrer une application EL0 ou mettre à jour le système
+
+NexOS Control peut aider à préparer et expliquer les changements. L’application
+est intégrée à l’image au moment de la compilation. Le shell existant expose
+ensuite la commande `app [arguments]`. L’application tourne en EL0.
+
+Enregistrer une application C freestanding locale qui implémente
+`userspace/nexos_app.h`, par exemple :
+
+```c
+#include "nexos_app.h"
+
+void nexos_app_main(const char *args, void (*write_text)(const char *)) {
+    write_text("Bonjour NexOS\n");
+    if (*args) {
+        write_text(args);
+        write_text("\n");
+    }
+}
+```
+
+Compiler et vérifier en QEMU, puis générer l’image à déployer :
+
+```bash
+NEXOS_APP_SOURCE=/chemin/application.c ./build.sh qemu
+./run.sh
+# Dans le shell NexOS, saisir : app test
+NEXOS_APP_SOURCE=/chemin/application.c ./build.sh sd
+```
+
+Pour une modification complète, appliquer les changements relus dans les
+sources du noyau ou des pilotes, puis suivre le même cycle de compilation et
+de vérification. La cible `sd` recompile le noyau avant de produire
+`build/rpi4/nexos-rpi4-sd.img`. Conserver l’image actuelle pour revenir en arrière,
+puis déployer l’image approuvée selon la procédure Raspberry Pi ci-dessus.

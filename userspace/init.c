@@ -2,6 +2,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#ifdef NEXOS_HAS_APP
+#include "nexos_app.h"
+#endif
+
 #define SYS_WRITE     0
 #define SYS_READ      1
 #define SYS_EXIT      2
@@ -103,6 +107,9 @@ static void run_command(const char *cmd) {
     } else if (u_strcmp(cmd, "help") == 0) {
         u_puts("NexOS EL0 Shell commands:\n");
         u_puts("  help               - show this help\n");
+#ifdef NEXOS_HAS_APP
+        u_puts("  app [args]         - run the application built into this image\n");
+#endif
         u_puts("  uname              - print OS & privilege level\n");
         u_puts("  pid                - print current EL0 task ID\n");
         u_puts("  uptime             - print system uptime in ms\n");
@@ -130,6 +137,10 @@ static void run_command(const char *cmd) {
         u_puts("  fault              - attempt illegal EL0 read of kernel RAM\n");
         u_puts("  reboot             - reset system via PSCI\n");
         u_puts("  exit               - exit EL0 shell task\n");
+#ifdef NEXOS_HAS_APP
+    } else if (u_strcmp(cmd, "app") == 0 || u_strncmp(cmd, "app ", 4) == 0) {
+        nexos_app_main(cmd[3] == ' ' ? cmd + 4 : "", u_puts);
+#endif
     } else if (u_strcmp(cmd, "uname") == 0) {
         u_puts("NexOS 0.1.0 aarch64 headless-server (userspace EL0)\n");
     } else if (u_strcmp(cmd, "pid") == 0) {

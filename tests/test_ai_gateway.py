@@ -11,12 +11,14 @@ SCRIPT = os.path.join(os.path.dirname(os.path.dirname(__file__)), "scripts", "ne
 spec = importlib.util.spec_from_file_location("nexos_ai_gateway", SCRIPT)
 gateway_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gateway_module)
+sys.path.insert(0, os.path.dirname(SCRIPT))
 
 
 class Args:
     nexos_url = "https://127.0.0.1:18443"
     nexos_token = "test-token"
     model_path = None
+    model_threads = 2
     gateway_token = "gateway-test-secret"
     timeout = 2.0
 
@@ -72,6 +74,44 @@ class TestGateway(unittest.TestCase):
         with patch.object(gateway_module.HTTP, "open", side_effect=AssertionError("inference attempted HTTP")):
             with self.assertRaisesRegex(RuntimeError, "local GGUF file"):
                 self.gateway.local_reply("Bonjour", {})
+
+    def test_web_is_disabled_by_default(self):
+        self.gateway.web_hosts = frozenset()
+        with patch.object(self.gateway, "context") as context:
+            with self.assertRaisesRegex(ValueError, "web_source_not_allowed"):
+                self.gateway.chat({"prompt": "Bonjour", "source_url": "https://example.com/"})
+        context.assert_not_called()
+
+    def test_attached_web_source_is_passed_to_local_model(self):
+        self.gateway.web_hosts = {"example.com"}
+        self.gateway.model = Mock()
+        self.gateway.model.create_chat_completion.return_value = {
+            "choices": [{"message": {"content": "Réponse documentée."}}],
+        }
+        with patch("nexos_web_source.read_web_source", return_value="Documentation publique.") as read:
+            with patch.object(self.gateway, "context", return_value={}):
+                result = self.gateway.chat({
+                    "prompt": "Question privée", "source_url": "https://example.com/manual",
+                })
+        read.assert_called_once_with("https://example.com/manual", {"example.com"})
+        self.assertEqual(result["source_url"], "https://example.com/manual")
+        messages = self.gateway.model.create_chat_completion.call_args.kwargs["messages"]
+        self.assertIn("Documentation publique.", messages[0]["content"])
+        self.assertEqual(messages[-1]["content"], "Question privée")
+
+    def test_web_source_refuses_credentials_queries_and_private_addresses(self):
+        from nexos_web_source import read_web_source
+
+        with patch("nexos_web_source.socket.getaddrinfo") as resolve:
+            for url in ("https://user@example.com/", "https://example.com/?secret=1", "http://example.com/"):
+                with self.subTest(url=url), self.assertRaises(ValueError):
+                    read_web_source(url, {"example.com"})
+            resolve.assert_not_called()
+            resolve.return_value = [(2, 1, 6, "", ("127.0.0.1", 443))]
+            with patch("nexos_web_source.socket.socket") as connect:
+                with self.assertRaises(ValueError):
+                    read_web_source("https://example.com/", {"example.com"})
+            connect.assert_not_called()
 
     def test_chat_rejects_spoofed_system_messages(self):
         with patch.object(self.gateway, "context") as context:

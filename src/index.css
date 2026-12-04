@@ -99,3 +99,6 @@ pre { max-height: 68vh; white-space: pre-wrap; overflow-wrap: anywhere; padding:
 .assistant-diagnostics summary { color: var(--muted); cursor: pointer; }
 .assistant-diagnostics h3 { margin-top: 14px; font-size: 15px; }
 .storage-path { color: var(--muted); margin-bottom: 12px; }
+.web-source { margin-bottom: 10px; color: var(--muted); font-size: 13px; }
+.web-source label { margin-top: 8px; }
+.message a { color: var(--accent); }
