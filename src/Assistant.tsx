@@ -149,6 +149,7 @@ export default function Assistant({request, draft, active}: {
             <a href={app.url} target="_blank" rel="noreferrer">{app.name}</a>
             {app.description && <small>{app.description}</small>}
           </article>) : <small>Aucun dépôt trouvé.</small>}
+          {apps.length > 0 && <small>Pour intégrer une application adaptée, révisez les sources, compilez-les via <code>NEXOS_APP_SOURCE</code> et testez l’image sous QEMU.</small>}
         </div>}
         {partial && <small>Certaines données du serveur étaient indisponibles.</small>}
       </article>)}
