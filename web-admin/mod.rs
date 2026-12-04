@@ -526,7 +526,7 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
         }
         ("GET", "/api/v1/setup/status") => {
             let body = format!(
-                "{{\"needs_setup\":{},\"csprng_seeded\":{},\"csprng_source\":\"{}\"}}\n",
+                "{{\"needs_setup\":{},\"csprng_seeded\":{},\"csprng_source\":\"{}}}\n",
                 security::needs_setup(),
                 security::csprng::is_seeded(),
                 security::csprng::source_name()
@@ -647,7 +647,732 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
         );
     }
 
-    http_response("404 Not Found", "text/plain", None, b"Not found\n")
+    match (method, path) {
+        // --------------------------------------------------------------------
+        // Legacy / Stage 13 Endpoints (restored; backward compatible)
+        // --------------------------------------------------------------------
+        ("POST", "/api/login") => {
+            let body = format!(
+                "{{\"username\":\"{}\",\"role\":\"{}\",\"token\":\"{}\",\"tls\":{}}}\n",
+                json_escape(&session.username),
+                session.role.as_str(),
+                json_escape(&session.token),
+                is_tls
+            );
+            http_response("200 OK", "application/json", None, body.as_bytes())
+        }
+        ("GET", "/api/metrics") | ("GET", "/api/v1/system") => {
+            let ps = phys::stats();
+            let hs = heap::stats();
+            let ns = network::stats();
+            let tasks = scheduler::snapshot();
+            let svcs = services::snapshot();
+            let dtb_info = dtb::cached();
+            let dtb_model = dtb_info.as_ref().map(|d| d.model_str()).unwrap_or("unknown");
+            let total_cpus = dtb_info.as_ref().map(|d| d.cpu_count.max(1)).unwrap_or(1);
+            let cs = vfs::cache_stats();
+            let body = format!(
+                concat!(
+                    "{{\"board\":\"{}\",\"dtb_model\":\"{}\",\"uptime_ms\":{},\"ticks\":{},\"pa_bits\":{},",
+                    "\"online_cpus\":{},\"total_cpus\":{},\"tls\":{},",
+                    "\"ram_total_mib\":{},\"ram_free_mib\":{},\"dma32_free_pages\":{},",
+                    "\"heap_used_bytes\":{},\"heap_mapped_bytes\":{},\"heap_active_allocs\":{},",
+                    "\"cache_hits\":{},\"cache_misses\":{},\"disk_mounted\":{},",
+                    "\"net_ip\":\"{}\",\"net_ipv6\":\"{}\",\"net_rx_packets\":{},\"net_tx_packets\":{},",
+                    "\"tasks_total\":{},\"ctx_switches\":{},\"services_total\":{},\"auth_user\":\"{}\",\"auth_role\":\"{}}}\n"
+                ),
+                json_escape(crate::arch::boards::active::BOARD_NAME),
+                json_escape(dtb_model),
+                timer::uptime_ms(),
+                timer::ticks(),
+                ps.pa_bits,
+                smp::online_cpus(),
+                total_cpus,
+                is_tls,
+                (ps.total_frames * phys::PAGE_SIZE) / (1024 * 1024),
+                (ps.free_frames * phys::PAGE_SIZE) / (1024 * 1024),
+                ps.dma32_free_frames,
+                hs.used_bytes,
+                hs.mapped_bytes,
+                hs.active_allocs,
+                cs.map(|c| c.hits).unwrap_or(0),
+                cs.map(|c| c.misses).unwrap_or(0),
+                vfs::is_disk_mounted(),
+                ns.ip,
+                ns.link_local_ipv6,
+                ns.rx_packets,
+                ns.tx_packets,
+                tasks.len(),
+                scheduler::total_switches(),
+                svcs.len(),
+                json_escape(&session.username),
+                session.role.as_str()
+            );
+            http_response("200 OK", "application/json", None, body.as_bytes())
+        }
+        ("GET", "/api/services") | ("GET", "/api/v1/services") => {
+            let svcs = services::snapshot();
+            let mut body = String::from("{\"services\":[");
+            for (i, s) in svcs.iter().enumerate() {
+                if i > 0 {
+                    body.push(',');
+                }
+                body.push_str(&format!(
+                    "{{\"name\":\"{}\",\"description\":\"{}\",\"state\":\"{:?}\",\"restarts\":{},\"autostart\":{},\"pid\":{}}}",
+                    json_escape(&s.name),
+                    json_escape(&s.description),
+                    s.state,
+                    s.restarts,
+                    s.autostart,
+                    s.task_id.map(|p| format!("{}", p)).unwrap_or_else(|| String::from("null"))
+                ));
+            }
+            body.push_str("]}\n");
+            http_response("200 OK", "application/json", None, body.as_bytes())
+        }
+        ("GET", "/api/logs") => {
+            let logs = log::format_recent(25);
+            http_response("200 OK", "text/plain; charset=utf-8", None, logs.as_bytes())
+        }
+        ("POST", "/api/services/restart")
+        | ("POST", "/api/v1/services/restart")
+        | ("POST", "/api/v1/services/start")
+        | ("POST", "/api/v1/services/stop") => {
+            if security::authorize(&session, PERM_MANAGE_SERVICES, "web_ctrl_service")
+                == Err(SecurityError::PermissionDenied)
+            {
+                return http_response(
+                    "403 Forbidden",
+                    "application/json",
+                    None,
+                    b"{\"error\":\"permission_denied\",\"required\":\"PERM_MANAGE_SERVICES\"}\n",
+                );
+            }
+            let Some(svc_name) = query_param(query, "name").or_else(|| extract_json_str(body_str, "name")) else {
+                return http_response(
+                    "400 Bad Request",
+                    "application/json",
+                    None,
+                    b"{\"error\":\"invalid_service_name\"}\n",
+                );
+            };
+            if svc_name.is_empty() || svc_name.len() > 48 {
+                return http_response(
+                    "400 Bad Request",
+                    "application/json",
+                    None,
+                    b"{\"error\":\"invalid_service_name\"}\n",
+                );
+            }
+            let action_res: Result<Option<u64>, &'static str> = if path.ends_with("/start") {
+                services::start_service(&svc_name).map(Some)
+            } else if path.ends_with("/stop") {
+                services::stop_service(&svc_name).map(|()| None)
+            } else {
+                services::restart_service(&svc_name).map(Some)
+            };
+            match action_res {
+                Ok(Some(new_pid)) => {
+                    let body = format!(
+                        "{{\"restarted\":\"{}\",\"service\":\"{}\",\"new_pid\":{}}}\n",
+                        json_escape(&svc_name),
+                        json_escape(&svc_name),
+                        new_pid
+                    );
+                    http_response("200 OK", "application/json", None, body.as_bytes())
+                }
+                Ok(None) => {
+                    let body = format!("{{\"stopped\":\"{}}}\n", json_escape(&svc_name));
+                    http_response("200 OK", "application/json", None, body.as_bytes())
+                }
+                Err(e) => {
+                    let status = if e == "Service not found" {
+                        "404 Not Found"
+                    } else {
+                        "409 Conflict"
+                    };
+                    let body = format!("{{\"error\":\"{}\"}}\n", json_escape(e));
+                    http_response(status, "application/json", None, body.as_bytes())
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // /api/v1/* Extended Management API (restored)
+        // --------------------------------------------------------------------
+        ("GET", "/api/v1/tasks") => {
+            let tasks = scheduler::snapshot();
+            let mut body = String::from("{\"tasks\":[");
+            for (i, t) in tasks.iter().enumerate() {
+                if i > 0 {
+                    body.push(',');
+                }
+                body.push_str(&format!(
+                    "{{\"id\":{},\"parent_id\":{},\"name\":\"{}\",\"prio\":{},\"el\":\"{}\",\"state\":\"{:?}\",\"cpu\":{},\"ticks\":{},\"switches\":{}}}",
+                    t.id,
+                    t.parent_id,
+                    json_escape(t.name_str()),
+                    t.priority,
+                    if t.is_user { "EL0" } else { "EL1" },
+                    t.state,
+                    t.last_cpu,
+                    t.ticks_run,
+                    t.switches
+                ));
+            }
+            body.push_str("]}\n");
+            http_response("200 OK", "application/json", None, body.as_bytes())
+        }
+        ("GET", "/api/v1/storage") => {
+            let req_path = query_param(query, "path")
+                .unwrap_or_else(|| String::from(if vfs::is_disk_mounted() { "/disk" } else { "/ram" }));
+            let cs = vfs::cache_stats();
+            let entries = vfs::list_dir(&req_path).unwrap_or_default();
+            let mut body = format!(
+                "{{\"disk_mounted\":{},\"path\":\"{}\",\"cache_hits\":{},\"cache_misses\":{},\"cache_dirty_writes\":{},\"cache_flushes\":{},\"entries\":[",
+                vfs::is_disk_mounted(),
+                json_escape(&req_path),
+                cs.map(|c| c.hits).unwrap_or(0),
+                cs.map(|c| c.misses).unwrap_or(0),
+                cs.map(|c| c.dirty_writes).unwrap_or(0),
+                cs.map(|c| c.flushes).unwrap_or(0),
+            );
+            for (i, e) in entries.iter().enumerate() {
+                if i > 0 {
+                    body.push(',');
+                }
+                body.push_str(&format!(
+                    "{{\"name\":\"{}\",\"is_dir\":{},\"size\":{}}}",
+                    json_escape(&e.name),
+                    e.is_dir,
+                    e.size
+                ));
+            }
+            body.push_str("]}\n");
+            http_response("200 OK", "application/json", None, body.as_bytes())
+        }
+        ("GET", "/api/v1/files") => {
+            let Some(fpath) = query_param(query, "path") else {
+                return http_response(
+                    "400 Bad Request",
+                    "application/json",
+                    None,
+                    b"{\"error\":\"missing_path\"}\n",
+                );
+            };
+            match vfs::read_file(&fpath) {
+                Ok(data) => http_response("200 OK", "application/octet-stream", None, &data),
+                Err(e) => {
+                    let status = match e {
+                        vfs::VfsError::NotFound => "404 Not Found",
+                        _ => "400 Bad Request",
+                    };
+                    let body = format!("{{\"error\":\"{:?}\"}}\n", e);
+                    http_response(status, "application/json", None, body.as_bytes())
+                }
+            }
+        }
+        ("POST", "/api/v1/files") => {
+            if security::authorize(&session, PERM_WRITE_VFS, "web_write_file")
+                == Err(SecurityError::PermissionDenied)
+            {
+                return http_response(
+                    "403 Forbidden",
+                    "application/json",
+                    None,
+                    b"{\"error\":\"permission_denied\",\"required\":\"PERM_WRITE_VFS\"}\n",
+                );
+            }
+            let Some(fpath) = query_param(query, "path") else {
+                return http_response(
+                    "400 Bad Request",
+                    "application/json",
+                    None,
+                    b"{\"error\":\"missing_path\"}\n",
+                );
+            };
+            match vfs::write_file(&fpath, body_bytes) {
+                Ok(()) => {
+                    let _ = vfs::sync();
+                    let body = format!(
+                        "{{\"written\":\"{}\",\"bytes\":{}}}\n",
+                        json_escape(&fpath),
+                        body_bytes.len()
+                    );
+                    http_response("200 OK", "application/json", None, body.as_bytes())
+                }
+                Err(e) => {
+                    let body = format!("{{\"error\":\"{:?}\"}}\n", e);
+                    http_response("400 Bad Request", "application/json", None, body.as_bytes())
+                }
+            }
+        }
+        ("GET", "/api/v1/network") => {
+            let ns = network::stats();
+            let body = format!(
+                "{{\"initialized\":{},\"mac\":\"{}\",\"ip\":\"{}\",\"ipv6\":\"{}\",\"mask\":\"{}\",\"gateway\":\"{}\",\"dns\":\"{}\",\"config_source\":\"{:?}\",\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{}}}\n",
+                ns.initialized,
+                ns.mac,
+                ns.ip,
+                ns.link_local_ipv6,
+                ns.mask,
+                ns.gateway,
+                ns.dns,
+                ns.config_source,
+                ns.rx_packets,
+                ns.tx_packets,
+                ns.rx_bytes,
+                ns.tx_bytes
+            );
+            http_response("200 OK", "application/json", None, body.as_bytes())
+        }
+        ("GET", "/api/v1/users") => {
+            if security::authorize(&session, PERM_AI_ADMIN, "web_list_users")
+                == Err(SecurityError::PermissionDenied)
+            {
+                return http_response(
+                    "403 Forbidden",
+                    "application/json",
+                    None,
+                    b"{\"error\":\"permission_denied\"}\n",
+                );
+            }
+            let users = security::list_users();
+            let mut body = String::from("{\"users\":[");
+            for (i, u) in users.iter().enumerate() {
+                if i > 0 {
+                    body.push(',');
+                }
+                body.push_str(&format!(
+                    "{{\"username\":\"{}\",\"role\":\"{}\",\"failed_attempts\":{},\"locked\":{}}}",
+                    json_escape(&u.username),
+                    u.role.as_str(),
+                    u.failed_attempts,
+                    u.locked
+                ));
+            }
+            body.push_str("]}\n");
+            http_response("200 OK", "application/json", None, body.as_bytes())
+        }
+        ("POST", "/api/v1/users") => {
+            if security::authorize(&session, PERM_AI_ADMIN, "web_create_user")
+                == Err(SecurityError::PermissionDenied)
+            {
+                return http_response(
+                    "403 Forbidden",
+                    "application/json",
+                    None,
+                    b"{\"error\":\"permission_denied\"}\n",
+                );
+            }
+            let uname = query_param(query, "user").or_else(|| extract_json_str(body_str, "username"));
+            let pass = query_param(query, "pass").or_else(|| extract_json_str(body_str, "password"));
+            let role_str = query_param(query, "role")
+                .or_else(|| extract_json_str(body_str, "role"))
+                .unwrap_or_else(|| String::from("viewer"));
+            let role = match role_str.as_str() {
+                "admin" => Role::Admin,
+                "operator" => Role::Operator,
+                "ai-agent" => Role::AiAgent,
+                _ => Role::Viewer,
+            };
+            let (Some(u), Some(p)) = (uname, pass) else {
+                return http_response(
+                    "400 Bad Request",
+                    "application/json",
+                    None,
+                    b"{\"error\":\"missing_username_or_password\"}\n",
+                );
+            };
+            match security::create_user(&u, &p, role) {
+                Ok(()) => {
+                    let body = format!(
+                        "{{\"created\":\"{}\",\"role\":\"{}}}\n",
+                        json_escape(&u),
+                        role.as_str()
+                    );
+                    http_response("201 Created", "application/json", None, body.as_bytes())
+                }
+                Err(e) => {
+                    let body = format!("{{\"error\":\"{:?}\"}}\n", e);
+                    http_response("400 Bad Request", "application/json", None, body.as_bytes())
+                }
+            }
+        }
+        ("DELETE", "/api/v1/users") => {
+            if security::authorize(&session, PERM_AI_ADMIN, "web_delete_user")
+                == Err(SecurityError::PermissionDenied)
+            {
+                return http_response(
+                    "403 Forbidden",
+                    "application/json",
+                    None,
+                    b"{\"error\":\"permission_denied\"}\n",
+                );
+            }
+            let Some(u) = query_param(query, "user") else {
+                return http_response(
+                    "400 Bad Request",
+                    "application/json",
+                    None,
+                    b"{\"error\":\"missing_user\"}\n",
+                );
+            };
+            match security::delete_user(&u) {
+                Ok(()) => {
+                    let body = format!("{{\"deleted\":\"{}}}\n", json_escape(&u));
+                    http_response("200 OK", "application/json", None, body.as_bytes())
+                }
+                Err(e) => {
+                    let status = match e {
+                        SecurityError::NotFound => "404 Not Found",
+                        SecurityError::PermissionDenied => "403 Forbidden",
+                        _ => "400 Bad Request",
+                    };
+                    let body = format!("{{\"error\":\"{:?}\"}}\n", e);
+                    http_response(status, "application/json", None, body.as_bytes())
+                }
+            }
+        }
+        ("GET", "/api/v1/audit") => {
+            if security::authorize(&session, PERM_AI_ADMIN, "web_read_audit")
+                == Err(SecurityError::PermissionDenied)
+            {
+                return http_response(
+                    "403 Forbidden",
+                    "application/json",
+                    None,
+                    b"{\"error\":\"permission_denied\"}\n",
+                );
+            }
+            let events = security::recent_audit_events();
+            let mut body = String::from("{\"events\":[");
+            for (i, ev) in events.iter().enumerate() {
+                if i > 0 {
+                    body.push(',');
+                }
+                body.push_str(&format!("\"{}\"", json_escape(ev)));
+            }
+            body.push_str("]}\n");
+            http_response("200 OK", "application/json", None, body.as_bytes())
+        }
+        ("GET", "/api/v1/ai") | ("GET", "/api/v1/ai/status") => {
+            let st = crate::ai_core::status();
+            let body = format!(
+                "{{\"initialized\":{},\"neon_verified\":{},\"model_loaded\":{},\"model_path\":\"{}\",\"vocab_size\":{},\"dim\":{},\"n_layers\":{},\"n_heads\":{},\"max_seq\":{},\"model_ram_bytes\":{},\"active_budget_bytes\":{},\"last_tokens_per_sec_x100\":{},\"total_inferences\":{}}}\n",
+                st.initialized,
+                st.neon_verified,
+                st.model_loaded,
+                json_escape(&st.model_path),
+                st.vocab_size,
+                st.dim,
+                st.n_layers,
+                st.n_heads,
+                st.max_seq,
+                st.model_ram_bytes,
+                st.active_budget_bytes,
+                st.last_tokens_per_sec_x100,
+                st.total_inferences
+            );
+            http_response("200 OK", "application/json", None, body.as_bytes())
+        }
+        ("GET", "/api/v1/ai/agents") => {
+            let body = crate::ai_core::agents::agents_status_json();
+            http_response("200 OK", "application/json", None, body.as_bytes())
+        }
+        ("GET", "/api/v1/ai/history") => {
+            let entries = crate::ai_core::agents::history();
+            let mut body = String::from("{\"history\":[");
+            for (i, entry) in entries.iter().enumerate() {
+                if i > 0 {
+                    body.push(',');
+                }
+                body.push_str(&format!(
+                    "{{\"agent\":\"{}\",\"summary\":\"{}\"}}",
+                    json_escape(entry.agent),
+                    json_escape(&entry.summary)
+                ));
+            }
+            body.push_str("]}\n");
+            http_response("200 OK", "application/json", None, body.as_bytes())
+        }
+        ("GET", "/api/v1/ai/memory") => {
+            let entries = crate::ai_core::memory::entries();
+            let mut body = String::from("{\"memory\":[");
+            for (i, entry) in entries.iter().enumerate() {
+                if i > 0 { body.push(','); }
+                body.push_str(&format!(
+                    "{{\"kind\":\"{}\",\"agent\":\"{}\",\"text\":\"{}\"}}",
+                    json_escape(&entry.kind),
+                    json_escape(&entry.agent),
+                    json_escape(&entry.text)
+                ));
+            }
+            body.push_str("]}\n");
+            http_response("200 OK", "application/json", None, body.as_bytes())
+        }
+        ("POST", "/api/v1/ai/repair/request") => {
+            if security::authorize(&session, PERM_AI_ADMIN, "web_ai_repair_request")
+                == Err(SecurityError::PermissionDenied)
+            {
+                return http_response("403 Forbidden", "application/json", None,
+                    b"{\"error\":\"permission_denied\",\"required\":\"PERM_AI_ADMIN\"}\n");
+            }
+            let service = query_param(query, "service")
+                .or_else(|| extract_json_str(body_str, "service"))
+                .unwrap_or_default();
+            match crate::ai_core::agents::request_service_restart(&service) {
+                Ok(p) => {
+                    let body = format!(
+                        "{{\"approval_required\":true,\"approval_id\":{},\"approval_token\":\"{}\",\"action\":\"{}\",\"target\":\"{}\",\"expires_ms\":{}}}\n",
+                        p.id, json_escape(&p.approval_token), json_escape(&p.action),
+                        json_escape(&p.target), p.expires_ms
+                    );
+                    http_response("202 Accepted", "application/json", None, body.as_bytes())
+                }
+                Err(e) => http_response("400 Bad Request", "application/json", None,
+                    format!("{{\"error\":\"{}\"}}\n", json_escape(e)).as_bytes())
+            }
+        }
+        ("POST", "/api/v1/ai/repair/approve") => {
+            if security::authorize(&session, PERM_AI_ADMIN, "web_ai_repair_approve")
+                == Err(SecurityError::PermissionDenied)
+            {
+                return http_response("403 Forbidden", "application/json", None,
+                    b"{\"error\":\"permission_denied\",\"required\":\"PERM_AI_ADMIN\"}\n");
+            }
+            let id = query_param(query, "id").and_then(|v| v.parse::<u64>().ok())
+                .or_else(|| extract_json_str(body_str, "id").and_then(|v| v.parse::<u64>().ok()));
+            let token = query_param(query, "token")
+                .or_else(|| extract_json_str(body_str, "token"));
+            let (Some(id), Some(token)) = (id, token) else {
+                return http_response("400 Bad Request", "application/json", None,
+                    b"{\"error\":\"missing_approval_id_or_token\"}\n");
+            };
+            match crate::ai_core::agents::approve_and_restart(id, &token) {
+                Ok((pid, target)) => {
+                    let verified = crate::ai_core::agents::verify_repair(&target);
+                    let body = format!(
+                        "{{\"restarted_pid\":{},\"verified\":{}}}\n",
+                        pid, verified
+                    );
+                    http_response("200 OK", "application/json", None, body.as_bytes())
+                }
+                Err(e) => http_response("400 Bad Request", "application/json", None,
+                    format!("{{\"error\":\"{}\"}}\n", json_escape(e)).as_bytes())
+            }
+        }
+        ("POST", "/api/v1/ai/chat") => {
+            let prompt = query_param(query, "prompt")
+                .or_else(|| extract_json_str(body_str, "prompt"))
+                .unwrap_or_default();
+            if prompt.is_empty() || prompt.len() > 1024 {
+                return http_response(
+                    "400 Bad Request",
+                    "application/json",
+                    None,
+                    b"{\"error\":\"invalid_prompt\"}\n",
+                );
+            }
+            let conversation_id = match query_param(query, "conversation_id") {
+                Some(id) => id.parse::<u64>().map(Some).map_err(|_| ()),
+                None => extract_json_uint(body_str, "conversation_id"),
+            };
+            let conversation_id = match conversation_id {
+                Ok(id) => id,
+                Err(()) => {
+                    return http_response(
+                        "400 Bad Request",
+                        "application/json",
+                        None,
+                        b"{\"error\":\"invalid_conversation_id\"}\n",
+                    );
+                }
+            };
+            let max_tokens = match query_param(query, "max_tokens") {
+                Some(value) => value.parse::<u64>().map(Some).map_err(|_| ()),
+                None => extract_json_uint(body_str, "max_tokens"),
+            };
+            let max_tokens = match max_tokens {
+                Ok(Some(value)) => value.clamp(1, 64) as usize,
+                Ok(None) => 24,
+                Err(()) => {
+                    return http_response(
+                        "400 Bad Request",
+                        "application/json",
+                        None,
+                        b"{\"error\":\"invalid_max_tokens\"}\n",
+                    );
+                }
+            };
+            match crate::ai_core::chat(&session.username, conversation_id, &prompt, max_tokens) {
+                Ok(result) => {
+                    let inference = result.inference;
+                    let body = format!(
+                        "{{\"mode\":\"model_inference\",\"conversation_id\":{},\"prompt\":\"{}\",\"output\":\"{}\",\"prompt_tokens\":{},\"generated_tokens\":{},\"elapsed_us\":{},\"elapsed_ms\":{},\"tokens_per_sec_x100\":{},\"aborted\":{}}}\n",
+                        result.conversation_id,
+                        json_escape(&prompt),
+                        json_escape(&inference.output),
+                        inference.prompt_tokens,
+                        inference.generated_tokens,
+                        inference.elapsed_us,
+                        inference.elapsed_ms,
+                        inference.tokens_per_sec_x100,
+                        inference.aborted
+                    );
+                    http_response("200 OK", "application/json", None, body.as_bytes())
+                }
+                Err(error) => {
+                    let (status, code) = match error {
+                        "No .nxm model loaded" => ("503 Service Unavailable", "model_unavailable"),
+                        "Conversation not found" => ("404 Not Found", "conversation_not_found"),
+                        "Prompt contains bytes unsupported by the model tokenizer" => {
+                            ("422 Unprocessable Entity", "unsupported_input")
+                        }
+                        "Prompt must be between 1 and 1024 bytes" => {
+                            ("400 Bad Request", "invalid_prompt")
+                        }
+                        _ => ("409 Conflict", "inference_failed"),
+                    };
+                    let body = format!(
+                        "{{\"error\":\"{}\",\"detail\":\"{}\"}}\n",
+                        code,
+                        json_escape(error)
+                    );
+                    http_response(status, "application/json", None, body.as_bytes())
+                }
+            }
+        }
+        ("POST", "/api/v1/ai/diagnose") => {
+            let prompt = query_param(query, "prompt")
+                .or_else(|| extract_json_str(body_str, "prompt"))
+                .unwrap_or_else(|| String::from("diagnose system"));
+            let observation = crate::ai_core::agents::diagnose(&prompt);
+            let body = format!(
+                "{{\"agent\":\"{}\",\"observation\":\"{}\",\"sensitive_action\":\"none\",\"approval_required\":false}}\n",
+                json_escape(observation.agent),
+                json_escape(&observation.summary)
+            );
+            http_response("200 OK", "application/json", None, body.as_bytes())
+        }
+        ("POST", "/api/v1/ai/load") => {
+            if security::authorize(&session, PERM_AI_ADMIN, "web_ai_load")
+                == Err(SecurityError::PermissionDenied)
+            {
+                return http_response(
+                    "403 Forbidden",
+                    "application/json",
+                    None,
+                    b"{\"error\":\"permission_denied\",\"required\":\"PERM_AI_ADMIN\"}\n",
+                );
+            }
+            let path_arg = query_param(query, "path")
+                .or_else(|| extract_json_str(body_str, "path"))
+                .unwrap_or_else(|| String::from("/disk/MODEL.NXM"));
+            match crate::ai_core::load_from_vfs(&path_arg) {
+                Ok(info) => {
+                    let body = format!("{{\"loaded\":true,\"info\":\"{}\"}}\n", json_escape(&info));
+                    http_response("200 OK", "application/json", None, body.as_bytes())
+                }
+                Err(e) => {
+                    let body = format!("{{\"loaded\":false,\"error\":\"{}\"}}\n", json_escape(&e));
+                    http_response("400 Bad Request", "application/json", None, body.as_bytes())
+                }
+            }
+        }
+        ("POST", "/api/v1/ai/unload") => {
+            if security::authorize(&session, PERM_AI_ADMIN, "web_ai_unload")
+                == Err(SecurityError::PermissionDenied)
+            {
+                return http_response(
+                    "403 Forbidden",
+                    "application/json",
+                    None,
+                    b"{\"error\":\"permission_denied\",\"required\":\"PERM_AI_ADMIN\"}\n",
+                );
+            }
+            let had = crate::ai_core::unload();
+            let body = format!("{{\"unloaded\":true,\"was_loaded\":{}}}\n", had);
+            http_response("200 OK", "application/json", None, body.as_bytes())
+        }
+        ("POST", "/api/v1/ai/infer") => {
+            let prompt = query_param(query, "prompt")
+                .or_else(|| extract_json_str(body_str, "prompt"))
+                .unwrap_or_else(|| String::from("nexos status"));
+            let max_tokens = query_param(query, "max_tokens")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(24)
+                .clamp(1, 64);
+            let temp_x100 = query_param(query, "temp_x100")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            match crate::ai_core::infer(&prompt, max_tokens, temp_x100, 1) {
+                Ok(res) => {
+                    let body = format!(
+                        "{{\"prompt\":\"{}\",\"output\":\"{}\",\"prompt_tokens\":{},\"generated_tokens\":{},\"elapsed_us\":{},\"elapsed_ms\":{},\"tokens_per_sec_x100\":{},\"aborted\":{}}}\n",
+                        json_escape(&prompt),
+                        json_escape(&res.output),
+                        res.prompt_tokens,
+                        res.generated_tokens,
+                        res.elapsed_us,
+                        res.elapsed_ms,
+                        res.tokens_per_sec_x100,
+                        res.aborted
+                    );
+                    http_response("200 OK", "application/json", None, body.as_bytes())
+                }
+                Err(e) => {
+                    let body = format!("{{\"error\":\"{}\"}}\n", json_escape(e));
+                    http_response("409 Conflict", "application/json", None, body.as_bytes())
+                }
+            }
+        }
+        ("POST", "/api/v1/ai/bench") => {
+            let max_tokens = query_param(query, "max_tokens")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(16)
+                .clamp(4, 32);
+            match crate::ai_core::benchmark(max_tokens) {
+                Ok(res) => {
+                    let body = format!(
+                        "{{\"kernel\":\"NEON_Q8_0\",\"generated_tokens\":{},\"elapsed_us\":{},\"elapsed_ms\":{},\"tokens_per_sec_x100\":{},\"output\":\"{}\"}}\n",
+                        res.generated_tokens,
+                        res.elapsed_us,
+                        res.elapsed_ms,
+                        res.tokens_per_sec_x100,
+                        json_escape(&res.output)
+                    );
+                    http_response("200 OK", "application/json", None, body.as_bytes())
+                }
+                Err(e) => {
+                    let body = format!("{{\"error\":\"{}\"}}\n", json_escape(e));
+                    http_response("409 Conflict", "application/json", None, body.as_bytes())
+                }
+            }
+        }
+        (_, "/api/login" | "/api/services/restart" | "/api/v1/services/restart" | "/api/v1/services/start" | "/api/v1/services/stop" | "/api/v1/ai/load" | "/api/v1/ai/unload" | "/api/v1/ai/infer" | "/api/v1/ai/bench" | "/api/v1/ai/chat" | "/api/v1/ai/diagnose" | "/api/v1/ai/repair/request" | "/api/v1/ai/repair/approve") => {
+            http_response(
+                "405 Method Not Allowed",
+                "application/json",
+                Some("Allow: POST\r\n"),
+                b"{\"error\":\"method_not_allowed\"}\n",
+            )
+        }
+        (_, "/api/metrics" | "/api/services" | "/api/logs" | "/api/v1/system" | "/api/v1/tasks" | "/api/v1/storage" | "/api/v1/network" | "/api/v1/services" | "/api/v1/audit" | "/api/v1/ai" | "/api/v1/ai/status" | "/api/v1/ai/agents" | "/api/v1/ai/history" | "/api/v1/ai/memory") => {
+            http_response(
+                "405 Method Not Allowed",
+                "application/json",
+                Some("Allow: GET\r\n"),
+                b"{\"error\":\"method_not_allowed\"}\n",
+            )
+        }
+        _ => http_response(
+            "404 Not Found",
+            "application/json",
+            None,
+            b"{\"error\":\"not_found\"}\n",
+        ),
+    }
 }
 
 fn http_response(
