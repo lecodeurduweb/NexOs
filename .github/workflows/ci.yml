@@ -1,15 +1,12 @@
 name: NexOS CI
-
 on:
   push:
     branches: [dev, finalisation/nexos-complete]
   pull_request:
     branches: [dev, main, finalisation/nexos-complete]
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
   host-unit-tests:
     name: Host unit tests (real kernel crypto code)
@@ -18,15 +15,12 @@ jobs:
     steps:
       - name: Checkout (clean clone)
         uses: actions/checkout@v4
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-
       - name: Run host unit tests against real kernel sources
         run: |
           cd host-tests
           cargo test --target x86_64-unknown-linux-gnu --verbose
-
   nexos-control-build:
     name: NexOS Control frontend (typecheck + bundle)
     runs-on: ubuntu-latest
@@ -34,25 +28,20 @@ jobs:
     steps:
       - name: Checkout (clean clone)
         uses: actions/checkout@v4
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '20'
           cache: 'npm'
-
       - name: Install dependencies (reproducible)
         run: npm ci --no-audit --no-fund
-
       - name: TypeScript typecheck
         run: npm run lint
-
       - name: Build production bundle
         run: |
           npm run build
           test -s dist/index.html
           ls -lh dist
-
   build-and-test:
     name: Build and test (QEMU virt / RPi4 artifacts)
     runs-on: ubuntu-latest
@@ -60,7 +49,6 @@ jobs:
     steps:
       - name: Checkout (clean clone)
         uses: actions/checkout@v4
-
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -71,46 +59,39 @@ jobs:
             iproute2 \
             python3
           mkdir -p logs
-          {
-            rustc --version || true
+          { rustc --version || true
             cargo --version || true
             aarch64-linux-gnu-gcc --version
             aarch64-linux-gnu-objcopy --version
             qemu-system-aarch64 --version
             python3 --version
           } 2>&1 | tee logs/dependencies.log
-
       - name: Install Rust toolchain and target
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-none
           components: rust-src
-
       - name: Record Rust toolchain
         run: |
           mkdir -p logs
           { rustc --version --verbose; cargo --version; rustup target list --installed; } 2>&1 | tee logs/rust-toolchain.log
-
       - name: Build all targets (QEMU virt and Raspberry Pi 4)
         run: |
           mkdir -p logs
           set -o pipefail
-          ./build.sh all 2>&1 | tee logs/build-all.log
+          bash build.sh all 2>&1 | tee logs/build-all.log
           test -s build/userspace/init.bin
           echo "userspace/init.bin generated OK"
-
       - name: Build Raspberry Pi 4 SD image (with NexOS Control bundle)
         run: |
           mkdir -p logs
           set -o pipefail
-          ./build.sh sd 2>&1 | tee logs/build-sd.log
-
+          bash build.sh sd 2>&1 | tee logs/build-sd.log
       - name: Security W^X ELF segment verification
         run: |
           mkdir -p logs
           set -o pipefail
-          {
-            aarch64-linux-gnu-readelf -lW build/userspace/init.elf
+          { aarch64-linux-gnu-readelf -lW build/userspace/init.elf
             aarch64-linux-gnu-readelf -lW build/qemu_virt/nexos-qemu.elf
             aarch64-linux-gnu-readelf -lW build/rpi4/nexos-rpi4.elf
             ! aarch64-linux-gnu-readelf -lW build/userspace/init.elf | grep -q RWE
@@ -118,20 +99,17 @@ jobs:
             ! aarch64-linux-gnu-readelf -lW build/rpi4/nexos-rpi4.elf | grep -q RWE
             echo "W^X PASS: 0 RWE segments in init.elf, nexos-qemu.elf, nexos-rpi4.elf"
           } 2>&1 | tee logs/security-wx.log
-
       - name: QEMU virt end-to-end tests
         run: |
           mkdir -p logs
           set -o pipefail
           python3 scripts/mk_test_disk.py build/test_disk.img 2>&1 | tee logs/qemu-test-disk.log
           python3 tests/run_all.py 2>&1 | tee logs/qemu-virt-tests.log
-
       - name: Raspberry Pi 4 build and SD image verification (no physical board)
         run: |
           mkdir -p logs
           set -o pipefail
-          {
-            ./build.sh rpi4
+          { bash build.sh rpi4
             test -s build/rpi4/kernel8.img
             test -s build/rpi4/nexos-rpi4.elf
             test -s build/rpi4/config.txt
@@ -141,25 +119,21 @@ jobs:
             sha256sum build/rpi4/nexos-rpi4-sd.img build/rpi4/kernel8.img | tee logs/rpi4-sha256.log
             echo "RPi4 artifacts & SD image: PASS (Physical board boot: NOT TESTED ON HARDWARE)"
           } 2>&1 | tee logs/rpi4-artifacts.log
-
       - name: Python gateway unit tests
         run: |
           mkdir -p logs
           set -o pipefail
           python3 -m unittest discover -s tests -p 'test_*.py' -v 2>&1 | tee logs/python-unit-tests.log
-
       - name: Pretrained AI model inference in QEMU
         run: |
           mkdir -p logs
           set -o pipefail
           python3 scripts/test_real_ai_model.py 2>&1 | tee logs/real-ai-model.log
-
       - name: Qwen2.5 conversational AI model in QEMU (real pretrained model)
         run: |
           mkdir -p logs
           set -o pipefail
           python3 scripts/test_real_qwen_model.py 2>&1 | tee logs/real-qwen-model.log
-
       - name: Upload logs and build artifacts
         if: always()
         uses: actions/upload-artifact@v4
