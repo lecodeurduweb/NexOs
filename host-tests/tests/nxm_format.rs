@@ -8,23 +8,23 @@ fn build_nxm_v2(payload: &[u8], flags: u32, payload_crc32: u32, payload_len: u64
     let mut h = Vec::with_capacity(NXM_CHAT_HEADER_SIZE + payload.len());
     h.extend_from_slice(&NXM_MAGIC);
     h.extend_from_slice(&NXM_VERSION_CHAT.to_le_bytes());
-    h.extend_from_slice(&32u32.to_le_bytes()); // vocab_size
-    h.extend_from_slice(&64u32.to_le_bytes()); // dim (mult of 32)
-    h.extend_from_slice(&128u32.to_le_bytes()); // hidden_dim
-    h.extend_from_slice(&2u32.to_le_bytes()); // n_layers
-    h.extend_from_slice(&4u32.to_le_bytes()); // n_heads (64/4=16 head_dim, even)
-    h.extend_from_slice(&2u32.to_le_bytes()); // n_kv_heads (kv_dim=32)
-    h.extend_from_slice(&64u32.to_le_bytes()); // max_seq
+    h.extend_from_slice(&32u32.to_le_bytes());
+    h.extend_from_slice(&64u32.to_le_bytes());
+    h.extend_from_slice(&128u32.to_le_bytes());
+    h.extend_from_slice(&2u32.to_le_bytes());
+    h.extend_from_slice(&4u32.to_le_bytes());
+    h.extend_from_slice(&2u32.to_le_bytes());
+    h.extend_from_slice(&64u32.to_le_bytes());
     h.extend_from_slice(&QUANT_Q8_0.to_le_bytes());
-    h.extend_from_slice(&10000.0f32.to_bits().to_le_bytes()); // rope_theta
+    h.extend_from_slice(&10000.0f32.to_bits().to_le_bytes());
     h.extend_from_slice(&flags.to_le_bytes());
     h.extend_from_slice(&payload_crc32.to_le_bytes());
     h.extend_from_slice(&payload_len.to_le_bytes());
-    h.extend_from_slice(&1u32.to_le_bytes()); // bos_id
-    h.extend_from_slice(&2u32.to_le_bytes()); // eos_id
-    h.extend_from_slice(&1e-5f32.to_bits().to_le_bytes()); // rms_epsilon
-    h.extend_from_slice(&0u32.to_le_bytes()); // reserved
-    h.extend_from_slice(&0u32.to_le_bytes()); // reserved padding (v2 header is 80 bytes)
+    h.extend_from_slice(&1u32.to_le_bytes());
+    h.extend_from_slice(&2u32.to_le_bytes());
+    h.extend_from_slice(&1e-5f32.to_bits().to_le_bytes());
+    h.extend_from_slice(&0u32.to_le_bytes());
+    h.extend_from_slice(&0u32.to_le_bytes());
     assert_eq!(h.len(), NXM_CHAT_HEADER_SIZE);
     h.extend_from_slice(payload);
     h
@@ -74,7 +74,7 @@ fn gguf_is_reported_unsupported_not_crash() {
 
 #[test]
 fn malformed_inputs_are_rejected_safely() {
-    assert!(matches!(NxmHeader::parse(&[0u8; 10]), Err(FormatError::TooSmall));
+    assert!(matches!(NxmHeader::parse(&[0u8; 10]), Err(FormatError::TooSmall)));
     let mut bad = build_nxm_v2(&[0u8; 8], FLAG_CRC32_INTEGRITY, 0, 8);
     bad[0] = b'X';
     assert!(matches!(NxmHeader::parse(&bad), Err(FormatError::BadMagic)));
@@ -84,8 +84,7 @@ fn malformed_inputs_are_rejected_safely() {
     let payload = vec![0u8; 8];
     let no_crc = build_nxm_v2(&payload, 0, 0, 8);
     assert!(matches!(NxmHeader::parse(&no_crc), Err(FormatError::InvalidHyperparams(_))));
-    let unknown_flags_payload = vec![0u8; 8];
-    let unk = build_nxm_v2(&unknown_flags_payload, FLAG_CRC32_INTEGRITY | (1 << 30), crc32(&unknown_flags_payload), unknown_flags_payload.len() as u64);
+    let unk = build_nxm_v2(&payload, FLAG_CRC32_INTEGRITY | (1 << 30), crc32(&payload), payload.len() as u64);
     assert!(matches!(NxmHeader::parse(&unk), Err(FormatError::InvalidHyperparams(_))));
     let mut d = build_nxm_v2(&payload, FLAG_CRC32_INTEGRITY, 0, 8);
     d[12..16].copy_from_slice(&33u32.to_le_bytes());
