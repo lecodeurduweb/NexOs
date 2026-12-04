@@ -127,7 +127,7 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
 fn build_chat_prompt(turns: &[ChatTurn], prompt: &str, chatml: bool) -> String {
     if chatml {
         let mut context = String::from(
-            "<|im_start|>system\nYou are NexOS, a helpful assistant. Reply in the user's language.<|im_end|>\n",
+            "<|im_start|>system\nYou are NexOS, a helpful assistant.<|im_end|>\n",
         );
         let current_turn = format!(
             "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
