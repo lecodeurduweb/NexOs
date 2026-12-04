@@ -59,8 +59,10 @@ NEXOS_URL=https://nexos.example NEXOS_OLLAMA_MODEL=qwen2.5:3b \
 
 Remplacer `nexos.example` par l’adresse du serveur, puis ouvrir
 `http://127.0.0.1:8765/` sur l’hôte. Pour un certificat NexOS autosigné,
-indiquer son certificat de confiance via `SSL_CERT_FILE`. Pour un accès à
-distance, garder l’écoute sur localhost et passer par un tunnel SSH ou un
+indiquer son certificat de confiance via `SSL_CERT_FILE` et utiliser le nom
+inscrit dans celui-ci. Le certificat intégré est régénéré au démarrage.
+Sous QEMU, pour un essai local, utiliser `NEXOS_URL=http://127.0.0.1:18080`
+avec la redirection HTTP active. Pour un accès à distance, garder l’écoute sur localhost et passer par un tunnel SSH ou un
 reverse proxy HTTPS. Le jeton de la passerelle protège ses routes d’intégration.
 
 Pour un fournisseur compatible OpenAI, utiliser `--provider openai` et
