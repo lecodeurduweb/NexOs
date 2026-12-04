@@ -24,6 +24,7 @@ fn build_nxm_v2(payload: &[u8], flags: u32, payload_crc32: u32, payload_len: u64
     h.extend_from_slice(&2u32.to_le_bytes()); // eos_id
     h.extend_from_slice(&1e-5f32.to_bits().to_le_bytes()); // rms_epsilon
     h.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    h.extend_from_slice(&0u32.to_le_bytes()); // reserved padding (v2 header is 80 bytes)
     assert_eq!(h.len(), NXM_CHAT_HEADER_SIZE);
     h.extend_from_slice(payload);
     h
