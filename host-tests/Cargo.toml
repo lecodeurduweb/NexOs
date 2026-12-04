@@ -1,0 +1,8 @@
+[package]
+name = "nexos-host-tests"
+version = "0.1.0"
+edition = "2021"
+description = "Host-runnable unit tests executing the REAL NexOS kernel crypto code (no copies)."
+
+[lib]
+path = "src/lib.rs"
