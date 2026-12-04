@@ -4,6 +4,9 @@
 Generates a standard-compliant FAT32 volume (>= 65,525 data clusters) inside
 a 512 MiB MBR disk image (Partition 1 active, type 0x0C, 1 MiB aligned at LBA 2048).
 
+Optionally embeds the NexOS Control web bundle (flat files, 8.3 names) from a
+directory (e.g. build/control) so the Web Admin can serve it from /disk/control/.
+
 STATUS: Image structure is verified against FAT32 specification on host & CI.
 Physical Raspberry Pi 4 boot requires copying Raspberry Pi Foundation proprietary
 boot firmware files (`start4.elf`, `fixup4.dat`, `bcm2711-rpi-4-b.dtb`) onto this
@@ -24,6 +27,8 @@ This FAT32 boot partition contains:
   - kernel8.img  (NexOS AArch64 kernel Image for BCM2711, loaded at 0x80000)
   - config.txt   (arm_64bit=1, enable_uart=1, gpu_mem=16, kernel=kernel8.img)
   - cmdline.txt  (headless UART kernel command line)
+  - NexOS Control web bundle (index.html + js/css), served by the Web Admin
+    at http://<pi-ip>/control/ (embedded fallback dashboard at /)
 
 REQUIRED PROPRIETARY FIRMWARE (NOT REDISTRIBUTED):
 To boot on a physical Raspberry Pi 4 Model B, copy the official Raspberry Pi
@@ -37,6 +42,28 @@ STATUS: Build-verified & FAT32 structure-verified on host; NOT YET EXECUTED ON P
 """
 
 
+def to_dos_name(filename: str) -> bytes:
+    """Convert a flat filename to a FAT 8.3 directory entry name."""
+    base, ext = os.path.splitext(filename)
+    base_b = base.upper().encode("ascii", "replace")[:8]
+    ext_b = ext[1:].upper().encode("ascii", "replace")[:3] if ext else b""
+    return base_b.ljust(8, b" ") + ext_b.ljust(3, b" ")
+
+
+def collect_control_files(control_dir: str | None) -> list[tuple[bytes, bytes]]:
+    """Collect flat NexOS Control bundle files as (dos_name, payload) entries."""
+    files: list[tuple[bytes, bytes]] = []
+    if not control_dir or not os.path.isdir(control_dir):
+        return files
+    for name in sorted(os.listdir(control_dir)):
+        p = os.path.join(control_dir, name)
+        if not os.path.isfile(p) or len(name) > 12 or name.startswith("."):
+            continue
+        with open(p, "rb") as f:
+            files.append((to_dos_name(name), f.read()))
+    return files
+
+
 def make_fat32_boot_partition(
     num_sectors: int,
     files: list[tuple[bytes, bytes]],
@@ -46,7 +73,6 @@ def make_fat32_boot_partition(
     sectors_per_cluster = 8  # 4 KiB clusters
     reserved_sectors = 32
     num_fats = 2
-    # Compute FAT size and data clusters iteratively so FAT32 >= 65525 clusters holds
     est_clusters = (num_sectors - reserved_sectors) // sectors_per_cluster
     fat_size_sectors = ((est_clusters + 2) * 4 + 511) // 512
     data_sectors = num_sectors - reserved_sectors - num_fats * fat_size_sectors
@@ -86,10 +112,8 @@ def make_fat32_boot_partition(
     bpb[82:90] = b"FAT32   "
     bpb[510:512] = b"\x55\xAA"
     buf[0:512] = bpb
-    # Backup boot sector at sector 6
     buf[6 * 512 : 7 * 512] = bpb
 
-    # FSInfo sector at sector 1
     fsinfo = bytearray(512)
     struct.pack_into("<I", fsinfo, 0, 0x41615252)
     struct.pack_into("<I", fsinfo, 484, 0x61417272)
@@ -135,7 +159,12 @@ def make_fat32_boot_partition(
     return buf
 
 
-def build_rpi4_sd_image(kernel8_path: str, config_path: str, out_path: str) -> None:
+def build_rpi4_sd_image(
+    kernel8_path: str,
+    config_path: str,
+    out_path: str,
+    control_dir: str | None = None,
+) -> None:
     with open(kernel8_path, "rb") as f:
         kernel8_bytes = f.read()
     with open(config_path, "rb") as f:
@@ -146,12 +175,13 @@ def build_rpi4_sd_image(kernel8_path: str, config_path: str, out_path: str) -> N
     total_sectors = 1048576  # 512 MiB SD card image (>= 65525 FAT32 clusters)
     part_start = 2048
     part_sectors = total_sectors - part_start
-    if len(kernel8_bytes) + 1024 * 1024 > part_sectors * 512:
-        raise ValueError("kernel8.img exceeds 512 MiB boot partition size")
+    control_files = collect_control_files(control_dir)
+    control_bytes = sum(len(p) for _, p in control_files)
+    if len(kernel8_bytes) + control_bytes + 1024 * 1024 > part_sectors * 512:
+        raise ValueError("kernel8.img + control bundle exceed 512 MiB boot partition size")
 
     disk = bytearray(total_sectors * 512)
 
-    # Bootable MBR Partition 1 (0x0C = W95 FAT32 LBA, active=0x80)
     mbr = bytearray(512)
     off = 446
     mbr[off] = 0x80
@@ -167,6 +197,7 @@ def build_rpi4_sd_image(kernel8_path: str, config_path: str, out_path: str) -> N
         (b"CMDLINE TXT", cmdline_bytes),
         (b"README  TXT", README_FIRMWARE),
     ]
+    files.extend(control_files)
     fat = make_fat32_boot_partition(part_sectors, files)
     disk[part_start * 512 : part_start * 512 + len(fat)] = fat
 
@@ -175,7 +206,7 @@ def build_rpi4_sd_image(kernel8_path: str, config_path: str, out_path: str) -> N
         f.write(disk)
     print(
         f"Created RPi4 MBR+FAT32 SD image at {out_path} ({len(disk) // (1024 * 1024)} MiB, "
-        f"kernel8.img={len(kernel8_bytes)} B)"
+        f"kernel8.img={len(kernel8_bytes)} B, control_files={len(control_files)}/{control_bytes} B)"
     )
 
 
@@ -183,4 +214,5 @@ if __name__ == "__main__":
     k8 = sys.argv[1] if len(sys.argv) > 1 else "build/rpi4/kernel8.img"
     cfg = sys.argv[2] if len(sys.argv) > 2 else "arch/arm64/boards/rpi4/config.txt"
     out = sys.argv[3] if len(sys.argv) > 3 else "build/rpi4/nexos-rpi4-sd.img"
-    build_rpi4_sd_image(k8, cfg, out)
+    ctl = sys.argv[4] if len(sys.argv) > 4 else None
+    build_rpi4_sd_image(k8, cfg, out, ctl)

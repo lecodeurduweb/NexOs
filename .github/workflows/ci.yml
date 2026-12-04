@@ -27,6 +27,32 @@ jobs:
           cd host-tests
           cargo test --target x86_64-unknown-linux-gnu --verbose
 
+  nexos-control-build:
+    name: NexOS Control frontend (typecheck + bundle)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout (clean clone)
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies (reproducible)
+        run: npm ci --no-audit --no-fund
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Build production bundle
+        run: |
+          npm run build
+          test -s dist/index.html
+          ls -lh dist
+
   build-and-test:
     name: Build and test (QEMU virt / RPi4 artifacts)
     runs-on: ubuntu-latest
@@ -73,7 +99,7 @@ jobs:
           test -s build/userspace/init.bin
           echo "userspace/init.bin generated OK"
 
-      - name: Build Raspberry Pi 4 SD image
+      - name: Build Raspberry Pi 4 SD image (with NexOS Control bundle)
         run: |
           mkdir -p logs
           set -o pipefail

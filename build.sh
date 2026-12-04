@@ -44,6 +44,23 @@ build_userspace() {
     ls -lh build/userspace/init.elf build/userspace/init.bin
 }
 
+# Build the NexOS Control React bundle (dist/ -> build/control/).
+# Skipped gracefully when node/npm are unavailable: the embedded fallback
+# dashboard in web-admin/mod.rs remains served at "/".
+build_control() {
+    if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+        echo "==> Building NexOS Control (React bundle)..."
+        npm ci --no-audit --no-fund
+        npm run build
+        rm -rf build/control
+        mkdir -p build/control
+        cp dist/* build/control/
+        ls -lh build/control
+    else
+        echo "    NOTE: node/npm unavailable; NexOS Control bundle skipped (embedded dashboard fallback remains)."
+    fi
+}
+
 build_qemu() {
     build_userspace
     echo "==> Building NexOS for QEMU virt (gic-version=2, cortex-a72) [${PROFILE}]..."
@@ -74,8 +91,9 @@ build_sd() {
     if [[ ! -f "build/rpi4/kernel8.img" ]]; then
         build_rpi4
     fi
-    echo "==> Building Raspberry Pi 4 MBR + FAT32 SD Card Image..."
-    python3 scripts/mk_rpi4_sd.py build/rpi4/kernel8.img arch/arm64/boards/rpi4/config.txt build/rpi4/nexos-rpi4-sd.img
+    build_control
+    echo "==> Building Raspberry Pi 4 MBR + FAT32 SD Card Image (with NexOS Control bundle)..."
+    python3 scripts/mk_rpi4_sd.py build/rpi4/kernel8.img arch/arm64/boards/rpi4/config.txt build/rpi4/nexos-rpi4-sd.img build/control
     ls -lh build/rpi4/nexos-rpi4-sd.img
 }
 
