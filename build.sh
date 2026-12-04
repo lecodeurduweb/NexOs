@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="$HOME/.cargo/bin:$PATH"
+export PATH="$HOME/.cargo/bin:$HOME/.rustup/toolchains/*/bin:$PATH"
 
 TARGET="${1:-all}"
 PROFILE="${PROFILE:-release}"
@@ -18,17 +18,43 @@ if command -v llvm-objcopy >/dev/null 2>&1; then
     OBJCOPY="llvm-objcopy"
 elif command -v aarch64-linux-gnu-objcopy >/dev/null 2>&1; then
     OBJCOPY="aarch64-linux-gnu-objcopy"
+elif command -v objcopy >/dev/null 2>&1; then
+    OBJCOPY="objcopy"
 else
-    echo "ERROR: Neither llvm-objcopy nor aarch64-linux-gnu-objcopy found." >&2
+    echo "ERROR: no objcopy found (install rustup component llvm-tools or binutils)." >&2
+    exit 1
+fi
+
+# Userspace EL0: prefer GNU cross-gcc, fall back to clang + rust-lld (no GNU toolchain needed)
+USER_CC=""
+USER_LD_MODE=""
+if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+    USER_CC="aarch64-linux-gnu-gcc"
+    USER_LD_MODE="gnu"
+elif command -v clang >/dev/null 2>&1; then
+    USER_CC="clang --target=aarch64-linux-gnu -ffreestanding"
+    USER_LD_MODE="lld"
+else
+    echo "ERROR: need either aarch64-linux-gnu-gcc or clang (with rust-lld) to build userspace." >&2
     exit 1
 fi
 
 build_userspace() {
-    echo "==> Building NexOS EL0 userspace (userspace/init.bin)..."
+    echo "==> Building NexOS EL0 userspace (userspace/init.bin) [ld=${USER_LD_MODE}]..."
     mkdir -p build/userspace
-    aarch64-linux-gnu-gcc -B/usr/bin/aarch64-linux-gnu- -ffreestanding -nostdlib -nostartfiles -static -O2 -Wall -Wextra \
-        -mgeneral-regs-only -Wl,-T,userspace/user.ld -Wl,--build-id=none \
-        userspace/crt0.S userspace/init.c -o build/userspace/init.elf
+    if [[ "$USER_LD_MODE" == "gnu" ]]; then
+        # shellcheck disable=SC2086
+        $USER_CC -nostdlib -nostartfiles -static -O2 -Wall -Wextra \
+            -mgeneral-regs-only -Wl,-T,userspace/user.ld -Wl,--build-id=none \
+            userspace/crt0.S userspace/init.c -o build/userspace/init.elf
+    else
+        # shellcheck disable=SC2086
+        $USER_CC -c userspace/crt0.S -o build/userspace/crt0.o
+        # shellcheck disable=SC2086
+        $USER_CC -c userspace/init.c -o build/userspace/init.o
+        rust-lld -flavor gnu -T userspace/user.ld --build-id=none \
+            build/userspace/crt0.o build/userspace/init.o -o build/userspace/init.elf
+    fi
     "$OBJCOPY" -O binary build/userspace/init.elf build/userspace/init.bin
     ls -lh build/userspace/init.elf build/userspace/init.bin
 }
