@@ -38,23 +38,28 @@ python3 tests/run_all.py
 
 ## NexOS Control et assistant conversationnel
 
-NexOS Control s’exécute sur une machine hôte qui peut joindre le serveur NexOS
-et le fournisseur IA. Le compte NexOS sert à ouvrir la console. L’assistant
+NexOS Control s’exécute sur votre machine, qui peut joindre le serveur NexOS.
+Le modèle s’exécute dans le processus Python à partir d’un fichier GGUF local.
+Les messages et la télémétrie utilisés par l’IA restent sur votre machine.
+Une fois le modèle et les dépendances installés, l’inférence fonctionne sans Internet.
+Le compte NexOS sert à ouvrir la console. L’assistant
 reçoit les six derniers échanges et un résumé de la télémétrie disponible
 avec les permissions du compte. Il explique les problèmes et propose des
 étapes de diagnostic en lecture seule. La conversation reste en mémoire dans
 l’onglet jusqu’à sa fermeture, son rechargement ou la déconnexion.
 
-Avec Node.js 22.12+ ou 24, Python 3.10+ et Ollama installé sur l’hôte :
+Avec Node.js 22.12+ ou 24 et Python 3.10+, téléchargez une seule fois un modèle
+de conversation GGUF, par exemple [Qwen2.5 1.5B Instruct Q4_K_M](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF), et placez-le dans un dossier local.
 
 ```bash
 npm ci
 npm run build
-ollama pull qwen2.5:3b
+python3 -m venv ~/nexos-control-venv
+~/nexos-control-venv/bin/python -m pip install llama-cpp-python
 read -rsp 'Jeton de la passerelle IA : ' NEXOS_AI_GATEWAY_TOKEN
 export NEXOS_AI_GATEWAY_TOKEN
-NEXOS_URL=https://nexos.example NEXOS_OLLAMA_MODEL=qwen2.5:3b \
-  python3 scripts/nexos_ai_gateway.py --control-dir dist --timeout 90
+NEXOS_URL=https://nexos.example ~/nexos-control-venv/bin/python scripts/nexos_ai_gateway.py \
+  --control-dir dist --model-path /chemin/qwen2.5-1.5b-instruct-q4_k_m.gguf
 ```
 
 Remplacer `nexos.example` par l’adresse du serveur, puis ouvrir
@@ -64,9 +69,3 @@ inscrit dans celui-ci. Le certificat intégré est régénéré au démarrage.
 Sous QEMU, pour un essai local, utiliser `NEXOS_URL=http://127.0.0.1:18080`
 avec la redirection HTTP active. Pour un accès à distance, garder l’écoute sur localhost et passer par un tunnel SSH ou un
 reverse proxy HTTPS. Le jeton de la passerelle protège ses routes d’intégration.
-
-Pour un fournisseur compatible OpenAI, utiliser `--provider openai` et
-configurer `NEXOS_AI_PROVIDER_URL` (sans le suffixe `/v1`),
-`NEXOS_AI_MODEL` et, si nécessaire, `NEXOS_AI_PROVIDER_API_KEY` sur l’hôte.
-Le fournisseur choisi reçoit les messages et la télémétrie résumée. Ollama
-local permet de les garder sur l’infrastructure du serveur.

@@ -3,7 +3,7 @@
 import importlib.util
 import os
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import unittest
 
 
@@ -16,8 +16,7 @@ spec.loader.exec_module(gateway_module)
 class Args:
     nexos_url = "https://127.0.0.1:18443"
     nexos_token = "test-token"
-    provider = "ollama"
-    provider_url = "http://127.0.0.1:11434"
+    model_path = None
     gateway_token = "gateway-test-secret"
     timeout = 2.0
 
@@ -50,20 +49,29 @@ class TestGateway(unittest.TestCase):
         self.assertFalse(self.gateway.authorized(Wrong()))
 
 
-    def test_chat_passes_previous_turns_to_provider(self):
+    def test_chat_passes_previous_turns_to_local_model(self):
         history = [
             {"role": "user", "content": "Quelle mémoire reste libre ?"},
             {"role": "assistant", "content": "6 Gio."},
         ]
         context = {"system": {"ram_free_mib": 6144}}
+        self.gateway.model = Mock()
+        self.gateway.model.create_chat_completion.return_value = {
+            "choices": [{"message": {"content": "6144 Mio."}}],
+        }
         with patch.object(self.gateway, "context", return_value=context), patch.object(
-            gateway_module, "http_json", return_value={"message": {"content": "6144 Mio."}}
-        ) as request:
+            gateway_module.HTTP, "open", side_effect=AssertionError("inference attempted HTTP")
+        ):
             reply = self.gateway.chat({"prompt": "Et en Mio ?", "history": history}, "Bearer caller")
         self.assertEqual(reply, {"answer": "6144 Mio.", "context_fresh": True})
-        messages = request.call_args.kwargs["body"]["messages"]
+        messages = self.gateway.model.create_chat_completion.call_args.kwargs["messages"]
         self.assertEqual(messages[1:3], history)
         self.assertEqual(messages[0]["role"], "system")
+
+    def test_unconfigured_model_fails_locally(self):
+        with patch.object(gateway_module.HTTP, "open", side_effect=AssertionError("inference attempted HTTP")):
+            with self.assertRaisesRegex(RuntimeError, "local GGUF file"):
+                self.gateway.local_reply("Bonjour", {})
 
     def test_chat_rejects_spoofed_system_messages(self):
         with patch.object(self.gateway, "context") as context:

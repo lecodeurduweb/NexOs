@@ -66,7 +66,7 @@ export default function Assistant({request}: {request: (path: string, init?: Req
         const data = await response.json().catch(() => ({}));
         throw new Error(data.error === 'nexos_unavailable'
           ? 'Le serveur NexOS est injoignable. Vérifiez la connexion puis réessayez.'
-          : 'La passerelle ou le modèle IA est indisponible. Vérifiez sa configuration puis réessayez.');
+          : 'Le modèle IA local est indisponible. Vérifiez le fichier GGUF et réessayez.');
       }
       const data = await response.json();
       if (typeof data.answer !== 'string' || !data.answer.trim()) {
@@ -90,7 +90,7 @@ export default function Assistant({request}: {request: (path: string, init?: Req
 
   return <><section className="conversation" aria-label="Conversation avec NexOS AI">
     <div className="conversation-bar">
-      <div className="assistant-name"><span className="icon-tile"><Bot size={21}/></span><div><strong>NexOS AI</strong><small>Assistant d’administration</small></div></div>
+      <div className="assistant-name"><span className="icon-tile"><Bot size={21}/></span><div><strong>NexOS AI</strong><small>Assistant local</small></div></div>
       <button className="quiet" onClick={() => {
         pending.current?.abort();
         pending.current = null;

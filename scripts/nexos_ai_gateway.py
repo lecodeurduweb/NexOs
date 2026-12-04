@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Secure host-side gateway for NexOS AI agents.
+"""Serve NexOS Control and run assistant inference from a local GGUF file.
 
-The Raspberry Pi never hosts or authenticates a remote model. This process runs
-on another trusted machine and sends only an explicit diagnostic context plus
-the administrator prompt to a local Ollama or OpenAI-compatible endpoint.
-Write operations to NexOS require an explicit approval token for this process.
+The assistant runs in this process. HTTP requests are for the NexOS
+administration API. Write operations require explicit approval.
 """
 
 from __future__ import annotations
@@ -17,6 +15,7 @@ import mimetypes
 from pathlib import Path
 import os
 import secrets
+from threading import Lock
 import time
 import urllib.error
 import urllib.request
@@ -29,7 +28,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-HTTP = urllib.request.build_opener(NoRedirect)
+HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
 CONTROL_ROUTES = {
     "GET": {"/api/v1/" + route for route in ("setup/status", "system", "services", "tasks", "network", "storage", "users", "ai/agents", "ai/status", "ai/history", "ai/memory")} | {"/api/logs"},
     "POST": {"/api/login", "/api/v1/setup", "/api/v1/users", "/api/v1/services/start", "/api/v1/services/stop", "/api/v1/services/restart"},
@@ -57,10 +56,10 @@ class Gateway:
     def __init__(self, args):
         self.nexos_url = args.nexos_url.rstrip("/")
         self.nexos_token = args.nexos_token
-        self.provider = args.provider
-        self.provider_url = args.provider_url.rstrip("/")
+        self.model_path = args.model_path
+        self.model = None
+        self.model_lock = Lock()
         self.gateway_token = args.gateway_token or os.getenv("NEXOS_AI_GATEWAY_TOKEN")
-        self.provider_api_key = os.getenv("NEXOS_AI_PROVIDER_API_KEY", "")
         self.request_timeout = args.timeout
         if not self.gateway_token:
             raise SystemExit("Set --gateway-token or NEXOS_AI_GATEWAY_TOKEN")
@@ -105,7 +104,7 @@ class Gateway:
                 result[name] = {"error": "telemetry_unavailable"}
         return result
 
-    def provider_reply(self, prompt: str, context, history=()):
+    def local_reply(self, prompt: str, context, history=()):
         system = (
             "You are NexOS Control, a helpful server administration assistant. "
             "Reply in the user's language. For questions about the server, use the "
@@ -124,33 +123,17 @@ class Gateway:
             *history,
             {"role": "user", "content": prompt},
         ]
-        if self.provider == "ollama":
-            response = http_json(
-                "POST", self.provider_url + "/api/chat",
-                body={
-                    "model": os.getenv("NEXOS_OLLAMA_MODEL", "llama3.2"),
-                    "messages": messages,
-                    "stream": False,
-                },
-                timeout=self.request_timeout,
-                extra_headers={"X-NexOS-Gateway": "1"},
-            )
-            return response.get("message", {}).get("content", "")
-        body = {"model": os.getenv("NEXOS_AI_MODEL", "local-model"), "messages": messages}
-        headers = {"X-NexOS-Gateway": "1"}
-        if self.provider_api_key:
-            headers["Authorization"] = f"Bearer {self.provider_api_key}"
-        response = http_json(
-            "POST",
-            self.provider_url + "/v1/chat/completions",
-            body=body,
-            timeout=self.request_timeout,
-            extra_headers=headers,
-        )
-        choices = response.get("choices", [])
-        if not choices:
-            raise RuntimeError("The AI provider returned no choices")
-        return choices[0].get("message", {}).get("content", "")
+        with self.model_lock:
+            if self.model is None:
+                if self.model_path is None:
+                    raise RuntimeError("Set --model-path to a local GGUF file")
+                try:
+                    from llama_cpp import Llama
+                except ImportError as exc:
+                    raise RuntimeError("Install llama-cpp-python to enable local inference") from exc
+                self.model = Llama(model_path=str(self.model_path), n_ctx=8192, verbose=False)
+            response = self.model.create_chat_completion(messages=messages, max_tokens=384, temperature=0.2)
+        return response["choices"][0]["message"]["content"]
 
     def chat(self, body, browser_auth=None):
         if not isinstance(body, dict):
@@ -173,11 +156,11 @@ class Gateway:
             messages.append({"role": role, "content": message["content"]})
         context = self.context(browser_auth)
         try:
-            answer = self.provider_reply(prompt.strip(), context, messages)
-        except (ValueError, AttributeError, TypeError, IndexError) as exc:
-            raise RuntimeError("The AI provider returned an invalid response") from exc
+            answer = self.local_reply(prompt.strip(), context, messages)
+        except (ValueError, AttributeError, TypeError, IndexError, KeyError) as exc:
+            raise RuntimeError("The local AI model returned an invalid response") from exc
         if not isinstance(answer, str) or not answer.strip():
-            raise RuntimeError("The AI provider returned an empty reply")
+            raise RuntimeError("The local AI model returned an empty reply")
         return {
             "answer": answer,
             "context_fresh": not any(isinstance(v, dict) and "error" in v for v in context.values()),
@@ -216,14 +199,16 @@ def main():
     parser.add_argument("--nexos-url", default=os.getenv("NEXOS_URL", "https://127.0.0.1:18443"))
     parser.add_argument("--nexos-token", default=os.getenv("NEXOS_TOKEN", ""))
     parser.add_argument("--gateway-token")
-    parser.add_argument("--provider", choices=("ollama", "openai"), default=os.getenv("NEXOS_AI_PROVIDER", "ollama"))
-    parser.add_argument("--provider-url", default=os.getenv("NEXOS_AI_PROVIDER_URL", "http://127.0.0.1:11434"))
+    parser.add_argument("--model-path", type=Path, default=os.getenv("NEXOS_AI_MODEL_PATH"),
+                        help="Path to a local chat model in GGUF format")
     parser.add_argument("--timeout", type=float, default=float(os.getenv("NEXOS_AI_TIMEOUT", "8")))
     parser.add_argument("--control-dir", type=Path, help="Serve the built NexOS Control UI")
     args = parser.parse_args()
     control_dir = args.control_dir.resolve() if args.control_dir else None
     if control_dir and not (control_dir / "index.html").is_file():
         parser.error("--control-dir must contain index.html (run npm run build)")
+    if args.model_path is not None and (not args.model_path.is_file() or args.model_path.suffix.lower() != ".gguf"):
+        parser.error("--model-path must point to a local .gguf file")
     gateway = Gateway(args)
 
     class Handler(BaseHTTPRequestHandler):
@@ -237,6 +222,7 @@ def main():
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'self'; connect-src 'self'; frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -323,7 +309,7 @@ def main():
             if not gateway.authorized(self):
                 return self.send_json(401, {"error": "unauthorized"})
             if self.path == "/health":
-                return self.send_json(200, {"status": "ready", "provider": gateway.provider})
+                return self.send_json(200, {"status": "ready", "provider": "local-gguf", "model_configured": gateway.model_path is not None})
             return self.send_json(404, {"error": "not_found"})
 
         def log_message(self, format, *args):
