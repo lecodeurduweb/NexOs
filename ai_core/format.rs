@@ -117,6 +117,9 @@ impl NxmHeader {
             if let Some(g) = inspect_gguf(data) {
                 return Err(FormatError::UnsupportedGguf(g));
             }
+            if data.len() >= NXM_MAGIC.len() && data[0..4] == NXM_MAGIC {
+                return Err(FormatError::TruncatedData);
+            }
             return Err(FormatError::TooSmall);
         }
         if data[0..4] != NXM_MAGIC {
@@ -212,7 +215,10 @@ impl NxmHeader {
         let actual_payload_len = total_file_size
             .checked_sub(header_size)
             .ok_or(FormatError::TruncatedData)?;
-        if actual_payload_len as u64 != payload_len {
+        if (actual_payload_len as u64) < payload_len {
+            return Err(FormatError::TruncatedData);
+        }
+        if (actual_payload_len as u64) > payload_len {
             return Err(FormatError::InvalidHyperparams("payload length mismatch"));
         }
 
@@ -285,12 +291,12 @@ impl NxmHeader {
     pub fn estimated_runtime_bytes(&self) -> usize {
         let kv_dim = self.kv_dim();
         let tied = (self.flags & FLAG_TIED_CLS) != 0;
-        let per_layer_q8 = Self::q8_matrix_bytes(self.dim, self.dim) // wq
-            + Self::q8_matrix_bytes(kv_dim, self.dim) * 2 // wk, wv
-            + Self::q8_matrix_bytes(self.dim, self.dim) // wo
-            + Self::q8_matrix_bytes(self.hidden_dim, self.dim) * 2 // w1, w3
-            + Self::q8_matrix_bytes(self.dim, self.hidden_dim); // w2
-        let per_layer_f32 = self.dim * 4 * 2; // rms_att + rms_ffn
+        let per_layer_q8 = Self::q8_matrix_bytes(self.dim, self.dim)
+            + Self::q8_matrix_bytes(kv_dim, self.dim) * 2
+            + Self::q8_matrix_bytes(self.dim, self.dim)
+            + Self::q8_matrix_bytes(self.hidden_dim, self.dim) * 2
+            + Self::q8_matrix_bytes(self.dim, self.hidden_dim);
+        let per_layer_f32 = self.dim * 4 * 2;
         let emb_bytes = Self::q8_matrix_bytes(self.vocab_size, self.dim);
         let cls_bytes = if tied { 0 } else { emb_bytes };
         let kv_cache_bytes = self.n_layers * 2 * self.max_seq * kv_dim * 4;

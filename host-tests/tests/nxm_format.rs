@@ -74,48 +74,29 @@ fn gguf_is_reported_unsupported_not_crash() {
 
 #[test]
 fn malformed_inputs_are_rejected_safely() {
-    // Too small, not GGUF
-    assert!(matches!(NxmHeader::parse(&[0u8; 10]), Err(FormatError::TooSmall)));
-    // Bad magic
+    assert!(matches!(NxmHeader::parse(&[0u8; 10]), Err(FormatError::TooSmall));
     let mut bad = build_nxm_v2(&[0u8; 8], FLAG_CRC32_INTEGRITY, 0, 8);
     bad[0] = b'X';
     assert!(matches!(NxmHeader::parse(&bad), Err(FormatError::BadMagic)));
-    // Unsupported version
     let mut v = build_nxm_v2(&[0u8; 8], FLAG_CRC32_INTEGRITY, 0, 8);
     v[4..8].copy_from_slice(&99u32.to_le_bytes());
     assert!(matches!(NxmHeader::parse(&v), Err(FormatError::UnsupportedVersion(99))));
-    // Missing CRC flag
     let payload = vec![0u8; 8];
     let no_crc = build_nxm_v2(&payload, 0, 0, 8);
-    assert!(matches!(
-        NxmHeader::parse(&no_crc),
-        Err(FormatError::InvalidHyperparams(_))
-    ));
-    // Unknown flag bits
-    let unk = build_nxm_v2(&payload, FLAG_CRC32_INTEGRITY | (1 << 30), 0, 8);
-    assert!(matches!(
-        NxmHeader::parse(&unk),
-        Err(FormatError::InvalidHyperparams(_))
-    ));
-    // dim not multiple of 32
+    assert!(matches!(NxmHeader::parse(&no_crc), Err(FormatError::InvalidHyperparams(_))));
+    let unknown_flags_payload = vec![0u8; 8];
+    let unk = build_nxm_v2(&unknown_flags_payload, FLAG_CRC32_INTEGRITY | (1 << 30), crc32(&unknown_flags_payload), unknown_flags_payload.len() as u64);
+    assert!(matches!(NxmHeader::parse(&unk), Err(FormatError::InvalidHyperparams(_))));
     let mut d = build_nxm_v2(&payload, FLAG_CRC32_INTEGRITY, 0, 8);
     d[12..16].copy_from_slice(&33u32.to_le_bytes());
-    assert!(matches!(
-        NxmHeader::parse(&d),
-        Err(FormatError::InvalidHyperparams(_))
-    ));
-    // payload length mismatch
+    assert!(matches!(NxmHeader::parse(&d), Err(FormatError::InvalidHyperparams(_))));
     let mut pl = build_nxm_v2(&payload, FLAG_CRC32_INTEGRITY, 0, 999);
     pl.truncate(NXM_CHAT_HEADER_SIZE + payload.len());
-    assert!(matches!(
-        NxmHeader::parse(&pl),
-        Err(FormatError::InvalidHyperparams(_))
-    ));
-    // Truncated header
-    assert!(matches!(
-        NxmHeader::parse(&bad[..NXM_CHAT_HEADER_SIZE - 1]),
-        Err(FormatError::TruncatedData)
-    ));
+    assert!(matches!(NxmHeader::parse(&pl), Err(FormatError::InvalidHyperparams(_))));
+    let valid_header = build_nxm_v2(&payload, FLAG_CRC32_INTEGRITY, 0, payload.len() as u64);
+    assert!(matches!(NxmHeader::parse(&valid_header[..NXM_CHAT_HEADER_SIZE - 1]), Err(FormatError::TruncatedData)));
+    let truncated_payload = build_nxm_v2(&payload, FLAG_CRC32_INTEGRITY, 0, (payload.len() + 1) as u64);
+    assert!(matches!(NxmHeader::parse(&truncated_payload), Err(FormatError::TruncatedData)));
 }
 
 #[test]
@@ -127,8 +108,23 @@ fn q8_size_and_budget_estimation_are_consistent() {
     let hdr = NxmHeader::parse(&file).unwrap();
     let est = hdr.estimated_runtime_bytes();
     assert!(est > 0);
-    // Tied classifier must cost less than untied
     let file2 = build_nxm_v2(&payload, FLAG_CRC32_INTEGRITY, crc, 64);
     let hdr2 = NxmHeader::parse(&file2).unwrap();
     assert!(hdr.estimated_runtime_bytes() < hdr2.estimated_runtime_bytes());
+}
+
+#[test]
+fn v2_rms_epsilon_requires_finite_value_in_open_closed_range() {
+    let payload = vec![0u8; 8];
+    for epsilon in [1e-5f32, 0.01f32] {
+        let mut file = build_nxm_v2(&payload, FLAG_CRC32_INTEGRITY, crc32(&payload), payload.len() as u64);
+        file[72..76].copy_from_slice(&epsilon.to_bits().to_le_bytes());
+        let header = NxmHeader::parse(&file).expect("valid RMS epsilon must parse");
+        assert_eq!(header.rms_epsilon, epsilon);
+    }
+    for epsilon in [0.0f32, -1e-5, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.010001] {
+        let mut file = build_nxm_v2(&payload, FLAG_CRC32_INTEGRITY, crc32(&payload), payload.len() as u64);
+        file[72..76].copy_from_slice(&epsilon.to_bits().to_le_bytes());
+        assert!(matches!(NxmHeader::parse(&file), Err(FormatError::InvalidHyperparams(_))));
+    }
 }
