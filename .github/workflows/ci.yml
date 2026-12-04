@@ -25,7 +25,7 @@ jobs:
       - name: Run host unit tests against real kernel sources
         run: |
           cd host-tests
-          cargo test --verbose
+          cargo test --target x86_64-unknown-linux-gnu --verbose
 
   build-and-test:
     name: Build and test (QEMU virt / RPi4 artifacts)
