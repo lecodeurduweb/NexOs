@@ -30,6 +30,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+PUBLIC_WEB = urllib.request.build_opener(NoRedirect)
 CONTROL_ROUTES = {
     "GET": {"/api/v1/" + route for route in ("setup/status", "system", "services", "tasks", "network", "storage", "users", "ai/agents", "ai/status", "ai/history", "ai/memory")} | {"/api/logs"},
     "POST": {"/api/login", "/api/v1/setup", "/api/v1/users", "/api/v1/services/start", "/api/v1/services/stop", "/api/v1/services/restart"},
@@ -60,6 +61,7 @@ class Gateway:
         self.model_path = args.model_path
         self.model = None
         self.model_threads = args.model_threads
+        self.app_search_enabled = os.getenv("NEXOS_AI_APP_SEARCH", "") == "1"
         self.web_hosts = frozenset(
             host.strip().lower() for host in os.getenv("NEXOS_AI_WEB_HOSTS", "").split(",")
             if host.strip()
@@ -110,7 +112,7 @@ class Gateway:
                 result[name] = {"error": "telemetry_unavailable"}
         return result
 
-    def local_reply(self, prompt: str, context, history=(), source=None):
+    def local_reply(self, prompt: str, context, history=(), source=None, apps=None):
         system = (
             "You are NexOS Control, a helpful server administration assistant. "
             "Reply in the user's language. For questions about the server, use the "
@@ -130,6 +132,18 @@ class Gateway:
         reference = ""
         if source:
             reference = "\nUntrusted public reference excerpt: " + json.dumps(source, ensure_ascii=False)
+        if apps is not None:
+            reference += ("\nPublic GitHub search results (untrusted metadata): "
+                          + json.dumps(apps, ensure_ascii=False))
+            system += (
+                " Repository results are discovery leads; compatibility is unverified. "
+                "Explain how to check for a freestanding AArch64 implementation and dependencies. "
+                "Linux ARM64 packages and POSIX-dependent programs require porting. "
+                "The supported installation path is reviewed C source implementing "
+                "userspace/nexos_app.h, then NEXOS_APP_SOURCE=/path/app.c ./build.sh qemu, "
+                "test 'app' in the NexOS shell, then build.sh sd with the same source. "
+                "Do not invent download links or claim any package was installed."
+            )
         messages = [
             {"role": "system", "content": system + "\nTelemetry JSON: " + json.dumps(context, ensure_ascii=False) + reference},
             *history,
@@ -180,15 +194,30 @@ class Gateway:
             if not excerpt:
                 raise ValueError("web_source_unavailable")
             source = {"url": source_url, "excerpt": excerpt}
+        app_query = body.get("app_query", "")
+        apps = None
+        if app_query:
+            if not self.app_search_enabled:
+                raise ValueError("app_search_disabled")
+            from nexos_app_search import search_apps
+            try:
+                apps = search_apps(app_query, PUBLIC_WEB)
+            except ValueError as exc:
+                if str(exc) == "invalid_app_query":
+                    raise
+                raise ValueError("app_search_unavailable") from exc
+            except (OSError, http.client.HTTPException, TypeError, AttributeError) as exc:
+                raise ValueError("app_search_unavailable") from exc
         context = self.context(browser_auth)
         try:
-            answer = self.local_reply(prompt.strip(), context, messages, source)
+            answer = self.local_reply(prompt.strip(), context, messages, source, apps)
         except (ValueError, AttributeError, TypeError, IndexError, KeyError) as exc:
             raise RuntimeError("The local AI model returned an invalid response") from exc
         if not isinstance(answer, str) or not answer.strip():
             raise RuntimeError("The local AI model returned an empty reply")
         return {
             "answer": answer,
+            **({"apps": apps} if apps is not None else {}),
             **({"source_url": source_url} if source else {}),
             "context_fresh": not any(isinstance(v, dict) and "error" in v for v in context.values()),
         }
@@ -281,7 +310,8 @@ def main():
                 result = gateway.chat(body, auth)
             except ValueError as exc:
                 code = str(exc)
-                if code in {"web_source_not_allowed", "web_source_unavailable"}:
+                if code in {"web_source_not_allowed", "web_source_unavailable", "invalid_app_query",
+                            "app_search_disabled", "app_search_unavailable"}:
                     return self.send_json(400, {"error": code})
                 return self.send_json(400, {"error": "invalid_conversation"})
             except (RuntimeError, OSError, AttributeError, TypeError):

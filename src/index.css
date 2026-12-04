@@ -125,3 +125,6 @@ pre { max-height: 68vh; white-space: pre-wrap; overflow-wrap: anywhere; padding:
   .search-field kbd { display: none; }
   .suggestions { grid-template-columns: minmax(0, 1fr); }
 }
+.web-source summary svg { vertical-align: text-bottom; margin-right: 4px; }
+.app-results { display: grid; gap: 7px; padding-top: 8px; }
+.app-results article { display: grid; gap: 3px; white-space: normal; }

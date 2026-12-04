@@ -113,6 +113,26 @@ class TestGateway(unittest.TestCase):
                     read_web_source("https://example.com/", {"example.com"})
             connect.assert_not_called()
 
+    def test_app_search_passes_only_public_keywords_to_github(self):
+        result = [{"name": "sample/app", "url": "https://github.com/sample/app", "description": ""}]
+        self.gateway.app_search_enabled = True
+        self.gateway.model = Mock()
+        self.gateway.model.create_chat_completion.return_value = {
+            "choices": [{"message": {"content": "Vérifiez la compatibilité."}}],
+        }
+        with patch("nexos_app_search.search_apps", return_value=result) as search:
+            with patch.object(self.gateway, "context", return_value={"private": "server data"}):
+                reply = self.gateway.chat({"prompt": "private question", "app_query": "public app"})
+        search.assert_called_once_with("public app", gateway_module.PUBLIC_WEB)
+        self.assertEqual(reply["apps"], result)
+
+    def test_app_search_disabled_rejects_before_context_fetch(self):
+        self.gateway.app_search_enabled = False
+        with patch.object(self.gateway, "context") as context:
+            with self.assertRaisesRegex(ValueError, "app_search_disabled"):
+                self.gateway.chat({"prompt": "application", "app_query": "public app"})
+        context.assert_not_called()
+
     def test_chat_rejects_spoofed_system_messages(self):
         with patch.object(self.gateway, "context") as context:
             with self.assertRaisesRegex(ValueError, "invalid_history"):

@@ -104,3 +104,15 @@ CPU, avec Qwen2.5 1.5B Q4_K_M et trois mesures à chaud de 96 jetons.
 
 Ces chiffres mesurent le modèle. Le temps total dans la console inclut
 la télémétrie NexOS et, lorsqu’une source est jointe, son téléchargement.
+
+### Rechercher les sources d’une application
+
+Démarrer la console avec `NEXOS_AI_APP_SEARCH=1`. Dans **Assistant IA**,
+ouvrir **Rechercher une application sur le Web**, saisir le nom public du
+projet et envoyer. Seuls ces mots-clés sont transmis à l’API publique de
+GitHub. L’assistant local reçoit les résultats pour expliquer les points de
+compatibilité à vérifier et les étapes d’intégration.
+
+La présence d’un dépôt dans les résultats ne valide pas sa compatibilité.
+Une application revue et adaptée à NexOS peut être compilée avec
+`NEXOS_APP_SOURCE` selon le [guide de déploiement](docs/INSTALLATION.md).
