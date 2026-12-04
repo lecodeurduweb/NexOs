@@ -1219,7 +1219,7 @@ fn http_response(
     out
 }
 
-const DASHBOARD_HTML: &[u8] = br#"<!doctype html>
+const DASHBOARD_HTML: &[u8] = r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -1247,12 +1247,16 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{border-bottom:1px
 .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.mut{color:var(--mut)}.hide{display:none}
 pre{background:#090d12;border:1px solid var(--bd);border-radius:6px;padding:10px;overflow:auto;max-height:300px;margin:8px 0 0}
 .auth-box{max-width:440px;margin:48px auto}
+#ai-prompt,#nav-search{width:100%;min-width:0}
+#ai-dialogue{white-space:pre-wrap;overflow-wrap:anywhere;max-height:350px}
+#ai-chat .row{margin-top:12px}
+#nav-search{max-width:320px;margin-bottom:10px}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="top">
-    <div><div class="brand">NexOS Headless Server Admin</div><div class="sub" id="hdr-sub">Standalone ARM64 Server OS Console</div></div>
+    <div><div class="brand">NexOS Control</div><div class="sub" id="hdr-sub">Standalone ARM64 Server OS Console</div></div>
     <div class="row hide" id="hdr-ctrls">
       <span class="tag" id="hdr-user">-</span>
       <button onclick="refreshAll()">Refresh</button>
@@ -1280,14 +1284,17 @@ pre{background:#090d12;border:1px solid var(--bd);border-radius:6px;padding:10px
 
   <div id="dash-view" class="hide">
     <div class="grid" id="kpis"></div>
+    <form role="search" id="nav-form">
+      <input id="nav-search" type="search" aria-label="Rechercher une rubrique" placeholder="Rechercher une rubrique…">
+    </form>
     <div class="tabs">
-      <button class="tab active" onclick="showTab('svc',this)">Services</button>
-      <button class="tab" onclick="showTab('tasks',this)">Tasks</button>
-      <button class="tab" onclick="showTab('vfs',this)">Storage &amp; Files</button>
-      <button class="tab" onclick="showTab('net',this)">Network</button>
-      <button class="tab" onclick="showTab('ai',this)">AI Core</button>
-      <button class="tab" onclick="showTab('users',this)">Users &amp; Audit</button>
-      <button class="tab" onclick="showTab('logs',this)">Kernel Logs</button>
+      <button class="tab active" data-section="svc" onclick="showTab('svc',this)">Services</button>
+      <button class="tab" data-section="tasks" onclick="showTab('tasks',this)">Tasks</button>
+      <button class="tab" data-section="vfs" onclick="showTab('vfs',this)">Storage &amp; Files</button>
+      <button class="tab" data-section="net" onclick="showTab('net',this)">Network</button>
+      <button class="tab" data-section="ai" onclick="showTab('ai',this)">Assistant IA</button>
+      <button class="tab" data-section="users" onclick="showTab('users',this)">Users &amp; Audit</button>
+      <button class="tab" data-section="logs" onclick="showTab('logs',this)">Kernel Logs</button>
     </div>
 
     <div id="tab-svc" class="card">
@@ -1310,8 +1317,17 @@ pre{background:#090d12;border:1px solid var(--bd);border-radius:6px;padding:10px
         <button onclick="aiUnload()">Unload</button>
         <button onclick="aiBench()">Benchmark NEON Q8_0</button>
       </div>
-      <div class="row"><input id="ai-prompt" value="nexos status" style="flex:1"><button class="btn-acc" onclick="aiInfer()">Run Inference</button></div>
-      <pre id="ai-pre"></pre>
+      <p class="mut" id="ai-model-status" role="status"></p>
+      <pre id="ai-dialogue" role="log" aria-label="Conversation avec le modèle embarqué"></pre>
+      <form id="ai-chat">
+        <div class="row">
+          <textarea id="ai-prompt" required rows="2" maxlength="400" aria-label="Votre message" placeholder="Votre message…"></textarea>
+          <button type="submit" class="btn-acc" id="ai-send">Envoyer</button>
+          <button type="button" id="ai-clear">Nouvelle conversation</button>
+          <span id="ai-chat-status" role="status" class="mut"></span>
+        </div>
+      </form>
+      <details><summary>Diagnostics du moteur</summary><pre id="ai-pre"></pre></details>
     </div>
     <div id="tab-users" class="card hide">
       <div class="row">
@@ -1327,6 +1343,22 @@ pre{background:#090d12;border:1px solid var(--bd);border-radius:6px;padding:10px
 </div>
 <script>
 const S=sessionStorage;let curTab='svc';
+let aiTurns=[], aiSession=0, aiAbort=null;
+const navSearch=document.getElementById('nav-search');
+const navTabs=[...document.querySelectorAll('.tab[data-section]')];
+const sectionTerms={svc:'services',tasks:'processus tâches',vfs:'stockage disque fichiers',net:'réseau ip',ai:'assistant chat modèle',users:'utilisateurs sécurité',logs:'journaux console'};
+function normalized(value){return value.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');}
+navSearch.addEventListener('input',()=>{
+  const text=normalized(navSearch.value.trim());
+  navTabs.forEach(btn=>{btn.hidden=!normalized(btn.textContent+' '+sectionTerms[btn.dataset.section]).includes(text);});
+});
+document.getElementById('nav-form').addEventListener('submit',event=>{
+  event.preventDefault();
+  const match=navTabs.find(btn=>!btn.hidden);
+  if(match){navSearch.value='';navSearch.dispatchEvent(new Event('input'));match.click();match.focus();}
+});
+document.getElementById('ai-chat').addEventListener('submit',aiInfer);
+document.getElementById('ai-clear').addEventListener('click',clearChat);
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function hdr(){const t=S.getItem('nx_tok');return t?{'Authorization':'Bearer '+t}:{};}
 async function api(u,opt={}){opt.headers=Object.assign({},hdr(),opt.headers||{});const r=await fetch(u,opt);if(r.status===401){logout();throw new Error('401');}return r;}
@@ -1349,7 +1381,7 @@ async function submitLogin(){
   if(r.ok){const j=await r.json();S.setItem('nx_tok',j.token);S.setItem('nx_usr',j.username+' ('+j.role+')');showDash();}
   else{m.textContent='Authentication failed ('+r.status+')';}
 }
-function logout(){S.removeItem('nx_tok');S.removeItem('nx_usr');document.getElementById('dash-view').classList.add('hide');document.getElementById('hdr-ctrls').classList.add('hide');document.getElementById('login-view').classList.remove('hide');}
+function logout(){clearChat();S.removeItem('nx_tok');S.removeItem('nx_usr');document.getElementById('dash-view').classList.add('hide');document.getElementById('hdr-ctrls').classList.add('hide');document.getElementById('login-view').classList.remove('hide');}
 function showDash(){
   document.getElementById('setup-view').classList.add('hide');document.getElementById('login-view').classList.add('hide');
   document.getElementById('dash-view').classList.remove('hide');document.getElementById('hdr-ctrls').classList.remove('hide');
@@ -1381,7 +1413,12 @@ async function refreshAll(){
     document.getElementById('task-body').innerHTML=d.tasks.map(t=>`<tr><td>${t.id}</td><td>${esc(t.name)}</td><td>${esc(t.el)}</td><td>${t.prio}</td><td>${esc(t.state)}</td><td>${t.cpu}</td><td>${t.ticks}</td><td>${t.switches}</td></tr>`).join('');
   }else if(curTab==='vfs'){await loadVfs();}
   else if(curTab==='net'){document.getElementById('net-pre').textContent=JSON.stringify(await(await api('/api/v1/network')).json(),null,2);}
-  else if(curTab==='ai'){document.getElementById('ai-pre').textContent=JSON.stringify(await(await api('/api/v1/ai')).json(),null,2);}
+  else if(curTab==='ai'){
+    const state=await(await api('/api/v1/ai/status')).json();
+    document.getElementById('ai-model-status').textContent=state.model_loaded
+      ? 'Modèle embarqué : '+state.model_path
+      : 'Chargez un modèle NexOS .nxm depuis le disque du Pi.';
+  }
   else if(curTab==='users'){
     const ru=await api('/api/v1/users');
     if(ru.ok){const u=await ru.json();document.getElementById('usr-body').innerHTML=u.users.map(x=>`<tr><td>${esc(x.username)}</td><td>${esc(x.role)}</td><td>${x.failed_attempts}</td><td>${x.locked}</td><td><button class="btn-bad" onclick="delUser('${esc(x.username)}')">Delete</button></td></tr>`).join('');}
@@ -1402,7 +1439,57 @@ async function writeVfs(){const p=document.getElementById('wr-path').value.trim(
 async function aiLoad(){const p=document.getElementById('ai-mpath').value.trim();document.getElementById('ai-pre').textContent=await(await api('/api/v1/ai/load?path='+encodeURIComponent(p),{method:'POST'})).text();}
 async function aiUnload(){document.getElementById('ai-pre').textContent=await(await api('/api/v1/ai/unload',{method:'POST'})).text();}
 async function aiBench(){document.getElementById('ai-pre').textContent=await(await api('/api/v1/ai/bench',{method:'POST'})).text();}
-async function aiInfer(){const pr=document.getElementById('ai-prompt').value;document.getElementById('ai-pre').textContent=await(await api('/api/v1/ai/infer?prompt='+encodeURIComponent(pr),{method:'POST'})).text();}
+function clearChat(){
+  ++aiSession;
+  if(aiAbort){aiAbort.abort();aiAbort=null;}
+  aiTurns=[];
+  for(const id of ['ai-dialogue','ai-chat-status','ai-pre'])document.getElementById(id).textContent='';
+  document.getElementById('ai-prompt').value='';
+  document.getElementById('ai-send').disabled=false;
+}
+async function aiInfer(event){
+  event.preventDefault();
+  const input=document.getElementById('ai-prompt');
+  const prompt=input.value.trim().replace(/\s+/g,' ');
+  if(!prompt||aiAbort)return;
+  const bytes=new TextEncoder();
+  if(bytes.encode(prompt).length>400){
+    document.getElementById('ai-chat-status').textContent='Réduisez la longueur du message.';
+    return;
+  }
+  const session=aiSession;
+  const controller=new AbortController();
+  aiAbort=controller;
+  const button=document.getElementById('ai-send');
+  const status=document.getElementById('ai-chat-status');
+  const dialogue=document.getElementById('ai-dialogue');
+  const suffix='User: '+prompt+' Assistant:';
+  let context=suffix;
+  for(const turn of aiTurns.slice(-3).reverse()){
+    const prior=('User: '+turn.prompt+' Assistant: '+turn.answer+' ').replace(/\s+/g,' ');
+    if(bytes.encode(prior+context).length>400)break;
+    context=prior+context;
+  }
+  button.disabled=true;
+  status.textContent='Inférence en cours sur NexOS…';
+  try{
+    const response=await api('/api/v1/ai/infer?max_tokens=64&prompt='+encodeURIComponent(context),{method:'POST',signal:controller.signal});
+    const result=await response.json();
+    if(session!==aiSession)return;
+    if(!response.ok)throw new Error(result.error||'Inférence indisponible');
+    if(typeof result.output!=='string'||!result.output.trim())throw new Error('Le modèle a renvoyé une réponse vide.');
+    aiTurns.push({prompt,answer:result.output});
+    if(aiTurns.length>20)aiTurns.shift();
+    dialogue.textContent=aiTurns.map(({prompt,answer})=>'Vous : '+prompt+'\nNexOS : '+answer).join('\n\n');
+    dialogue.scrollTop=dialogue.scrollHeight;
+    if(input.value.trim().replace(/\s+/g,' ')===prompt)input.value='';
+    status.textContent=(result.tokens_per_sec_x100/100).toFixed(2)+' jetons/s';
+  }catch(error){
+    if(session===aiSession)status.textContent=error.message;
+  }finally{
+    if(session===aiSession){aiAbort=null;button.disabled=false;}
+  }
+}
 async function createUser(){
   const u=document.getElementById('u-name').value.trim(),p=document.getElementById('u-pass').value,r=document.getElementById('u-role').value;
   await api('/api/v1/users?user='+encodeURIComponent(u)+'&pass='+encodeURIComponent(p)+'&role='+encodeURIComponent(r),{method:'POST'});refreshAll();
@@ -1412,4 +1499,4 @@ init();
 </script>
 </body>
 </html>
-"#;
+"#.as_bytes();

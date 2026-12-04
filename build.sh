@@ -26,9 +26,19 @@ fi
 build_userspace() {
     echo "==> Building NexOS EL0 userspace (userspace/init.bin)..."
     mkdir -p build/userspace
+    local -a app_args=()
+    if [[ -n "${NEXOS_APP_SOURCE:-}" ]]; then
+        if [[ ! -f "$NEXOS_APP_SOURCE" || "$NEXOS_APP_SOURCE" != *.c ]]; then
+            echo "ERROR: NEXOS_APP_SOURCE must point to a local C source file." >&2
+            exit 1
+        fi
+        local app_source
+        app_source="$(realpath -- "$NEXOS_APP_SOURCE")"
+        app_args=(-DNEXOS_HAS_APP -I "$PWD/userspace" "$app_source")
+    fi
     aarch64-linux-gnu-gcc -B/usr/bin/aarch64-linux-gnu- -ffreestanding -nostdlib -nostartfiles -static -O2 -Wall -Wextra \
         -mgeneral-regs-only -Wl,-T,userspace/user.ld -Wl,--build-id=none \
-        userspace/crt0.S userspace/init.c -o build/userspace/init.elf
+        userspace/crt0.S userspace/init.c "${app_args[@]}" -o build/userspace/init.elf
     "$OBJCOPY" -O binary build/userspace/init.elf build/userspace/init.bin
     ls -lh build/userspace/init.elf build/userspace/init.bin
 }
@@ -60,9 +70,7 @@ build_rpi4() {
 }
 
 build_sd() {
-    if [[ ! -f "build/rpi4/kernel8.img" ]]; then
-        build_rpi4
-    fi
+    build_rpi4
     echo "==> Building Raspberry Pi 4 MBR + FAT32 SD Card Image..."
     python3 scripts/mk_rpi4_sd.py build/rpi4/kernel8.img arch/arm64/boards/rpi4/config.txt build/rpi4/nexos-rpi4-sd.img
     ls -lh build/rpi4/nexos-rpi4-sd.img
