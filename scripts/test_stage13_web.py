@@ -534,7 +534,10 @@ def main():
             headers=bearer,
             timeout=inference_timeout,
         )
-        assert code == 200 and json.loads(body)["loaded"] is True
+        reload_result = json.loads(body)
+        assert code == 200 and reload_result["loaded"] is True, (
+            f"Real model reload failed: HTTP {code}: {body}"
+        )
 
         # 10. Users CRUD + 5-failure lockout (429) + /api/v1/audit
         audit_pw = "Aud-" + secrets.token_hex(6)
