@@ -7,12 +7,6 @@ description = "Host-runnable unit tests executing the REAL NexOS kernel crypto c
 [lib]
 path = "src/lib.rs"
 
-# Prevent bare-metal target override for host tests
-cargo-features = ["per-package-target"]
-
-[package.metadata]
-target = "x86_64-unknown-linux-gnu"
-
 [profile.dev]
 opt-level = 0
 
