@@ -2,21 +2,37 @@ name: NexOS CI
 
 on:
   push:
-    branches: [dev]
+    branches: [dev, finalisation/nexos-complete]
   pull_request:
-    branches: [dev, main]
+    branches: [dev, main, finalisation/nexos-complete]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  host-unit-tests:
+    name: Host unit tests (real kernel crypto code)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout (clean clone)
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run host unit tests against real kernel sources
+        run: |
+          cd host-tests
+          cargo test --verbose
+
   build-and-test:
     name: Build and test (QEMU virt / RPi4 artifacts)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - name: Checkout
+      - name: Checkout (clean clone)
         uses: actions/checkout@v4
 
       - name: Install system dependencies
@@ -54,6 +70,8 @@ jobs:
           mkdir -p logs
           set -o pipefail
           ./build.sh all 2>&1 | tee logs/build-all.log
+          test -s build/userspace/init.bin
+          echo "userspace/init.bin generated OK"
 
       - name: Build Raspberry Pi 4 SD image
         run: |
@@ -110,7 +128,7 @@ jobs:
           set -o pipefail
           python3 scripts/test_real_ai_model.py 2>&1 | tee logs/real-ai-model.log
 
-      - name: Qwen2.5 conversational AI model in QEMU
+      - name: Qwen2.5 conversational AI model in QEMU (real pretrained model)
         run: |
           mkdir -p logs
           set -o pipefail
