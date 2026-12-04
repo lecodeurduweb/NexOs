@@ -1,4 +1,4 @@
-import {ArrowUp, Bot, Plus, Server} from 'lucide-react';
+import {ArrowUp, Bot, Plus, Sparkles} from 'lucide-react';
 import {FormEvent, useEffect, useRef, useState} from 'react';
 
 type Message = {role: 'user' | 'assistant'; content: string; partial?: boolean; source?: string};
@@ -9,7 +9,11 @@ const suggestions = [
   'Comment intégrer une application EL0 et préparer une mise à jour ?'
 ];
 
-export default function Assistant({request}: {request: (path: string, init?: RequestInit) => Promise<Response>}) {
+export default function Assistant({request, draft, active}: {
+  request: (path: string, init?: RequestInit) => Promise<Response>;
+  draft: {question: string} | null;
+  active: boolean;
+}) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [prompt, setPrompt] = useState('');
   const [sourceUrl, setSourceUrl] = useState('');
@@ -18,11 +22,20 @@ export default function Assistant({request}: {request: (path: string, init?: Req
   const [diagnostics, setDiagnostics] = useState<{label: string; data: unknown}[]>([]);
   const pending = useRef<AbortController | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const appliedDraft = useRef<typeof draft>(null);
 
   useEffect(() => () => pending.current?.abort(), []);
   useEffect(() => {
     bottom.current?.scrollIntoView({block: 'nearest'});
   }, [messages, busy]);
+
+  useEffect(() => {
+    if (!active || busy || !draft || appliedDraft.current === draft) return;
+    appliedDraft.current = draft;
+    setPrompt(draft.question);
+    composer.current?.focus();
+  }, [active, draft, busy]);
 
   async function loadDiagnostics() {
     const sections = [
@@ -109,10 +122,10 @@ export default function Assistant({request}: {request: (path: string, init?: Req
     </div>
     <div className="transcript" role="log" aria-label="Messages">
       {!messages.length && <div className="welcome">
-        <span className="icon-tile welcome-icon"><Server size={26}/></span>
+        <span className="icon-tile welcome-icon"><Sparkles size={26}/></span>
         <h2>Comment puis-je vous aider ?</h2>
         <p>Posez une question sur votre serveur ou décrivez un problème.</p>
-        <div className="suggestions">{suggestions.map(text => <button key={text} disabled={busy} onClick={() => setPrompt(text)}>{text}</button>)}</div>
+        <div className="suggestions">{suggestions.map(text => <button key={text} disabled={busy} onClick={() => {setPrompt(text); composer.current?.focus();}}>{text}</button>)}</div>
       </div>}
       {messages.map(({role, content, partial, source}, index) => <article key={index} className={`message ${role}`}>
         <strong>{role === 'assistant' ? 'NexOS AI' : 'Vous'}</strong>
@@ -131,7 +144,7 @@ export default function Assistant({request}: {request: (path: string, init?: Req
           onChange={event => setSourceUrl(event.target.value)} disabled={busy}/></label>
       </details>
       <div className="composer-input">
-        <textarea aria-label="Votre message" value={prompt} onChange={event => setPrompt(event.target.value)} maxLength={1024} rows={2} placeholder="Écrivez votre message…" disabled={busy}/>
+        <textarea ref={composer} aria-label="Votre message" value={prompt} onChange={event => setPrompt(event.target.value)} maxLength={1024} rows={2} placeholder="Écrivez votre message…" disabled={busy}/>
         <button className="primary icon-button" aria-label="Envoyer" disabled={busy || !prompt.trim()}><ArrowUp size={19}/></button>
       </div>
     </form>

@@ -2,16 +2,17 @@ import {FormEvent, ReactElement, useEffect, useRef, useState} from 'react';
 
 import {Activity, ArrowUpRight, Bot, Boxes, Cpu, Database, LayoutDashboard, LogOut, Network, Server, Shield, Terminal, Timer} from 'lucide-react';
 import Assistant from './Assistant';
+import ControlSearch from './ControlSearch';
 
 const tabs = [
-  {id: 'overview', name: 'Vue d’ensemble', icon: LayoutDashboard},
-  {id: 'services', name: 'Services', icon: Boxes},
-  {id: 'processes', name: 'Processus', icon: Cpu},
-  {id: 'network', name: 'Réseau', icon: Network},
-  {id: 'storage', name: 'Stockage', icon: Database},
-  {id: 'security', name: 'Sécurité', icon: Shield},
-  {id: 'ai', name: 'Assistant IA', icon: Bot},
-  {id: 'logs', name: 'Journaux', icon: Terminal},
+  {id: 'overview', name: 'Vue d’ensemble', icon: LayoutDashboard, keywords: 'tableau de bord système mémoire ram cpu serveur'},
+  {id: 'services', name: 'Services', icon: Boxes, keywords: 'service arrêter démarrer redémarrer'},
+  {id: 'processes', name: 'Processus', icon: Cpu, keywords: 'tâches pid cpu'},
+  {id: 'network', name: 'Réseau', icon: Network, keywords: 'connexion ethernet ip ipv4 dns passerelle'},
+  {id: 'storage', name: 'Stockage', icon: Database, keywords: 'fichier disque sd volume'},
+  {id: 'security', name: 'Sécurité', icon: Shield, keywords: 'utilisateur compte rôle mot de passe'},
+  {id: 'ai', name: 'Assistant IA', icon: Bot, keywords: 'chat conversation aide modèle intelligence artificielle'},
+  {id: 'logs', name: 'Journaux', icon: Terminal, keywords: 'logs journal console'},
 ];
 
 type User = {username:string;role:string;failed_attempts:number;locked:boolean};
@@ -36,6 +37,8 @@ export default function App() {
   const [setupUser, setSetupUser] = useState('');
   const [setupPassword, setSetupPassword] = useState('');
   const [tab, setTab] = useState('overview');
+  const [assistantDraft, setAssistantDraft] = useState<{question: string} | null>(null);
+  const sectionHeading = useRef<HTMLHeadingElement>(null);
   const [system, setSystem] = useState<any>(null);
   const [services, setServices] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
@@ -241,15 +244,25 @@ export default function App() {
         )}</nav>
         <button className="signout" onClick={()=>{
           sessionStorage.removeItem('nexos_auth');
+          setAssistantDraft(null);
           setAuth(''); setOnline(false); setSystem(null); setPassword(''); setTab('overview');
           setServices([]); setTasks([]); setNetwork(null); setStorage(null); setUsers([]); setLogs(''); setError('');
         }}><LogOut size={17}/> Déconnexion</button>
       </aside>
       <section className="workspace">
         <header className="topbar"><div><Server size={17}/><span>{system?.board || 'NexOS'}</span></div>
+          <ControlSearch sections={tabs} onNavigate={id => {
+            setTab(id);
+            setError('');
+            sectionHeading.current?.focus();
+          }} onAsk={question => {
+            setAssistantDraft({question});
+            setTab('ai');
+            setError('');
+          }}/>
           <div className={online ? 'live' : 'live offline'}><i />{online ? 'Connecté' : 'Hors ligne'}</div>
         </header>
-        <div className="page-title"><h1>{activeTab?.name}</h1></div>
+        <div className="page-title"><h1 ref={sectionHeading} tabIndex={-1}>{activeTab?.name}</h1></div>
         {error && <div className="error" role="alert">{error}</div>}
         {tab==='overview' && <>
           <div className="overview-banner">
@@ -291,7 +304,7 @@ export default function App() {
             <button disabled={submitting}>Créer</button>
           </form>
         </> : <p>Cette section nécessite un compte administrateur.</p>)}
-        <div hidden={tab !== 'ai'}><Assistant request={api}/></div>
+        <div hidden={tab !== 'ai'}><Assistant request={api} draft={assistantDraft} active={tab === 'ai'}/></div>
         {tab==='logs' && <pre className="logs">{logs || 'Aucune entrée du journal système.'}</pre>}
       </section>
     </main>
