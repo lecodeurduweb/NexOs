@@ -36,6 +36,25 @@ python3 scripts/mk_test_disk.py build/test_disk.img
 python3 tests/run_all.py
 ```
 
+## NexOS autonome sur Raspberry Pi 4 (8 Go)
+
+Le noyau sert la console **NexOS Control** à la racine de son serveur HTTP/HTTPS.
+Le navigateur affiche la console et le Pi fournit les données et exécute
+l’inférence. Le PC n’a besoin d’aucune passerelle Python pour cette console.
+
+Dans **Assistant IA**, la console utilise directement l’API native et conserve
+un court contexte dans l’onglet. Déposer sur la carte un modèle compatible au
+format `MODEL.NXM` et vérifier son chargement dans la console. L’interface
+affiche le débit mesuré par le moteur embarqué pour chaque réponse. La
+qualité du dialogue dépend du modèle et du contexte pris en charge.
+
+Le moteur natif prend en charge les modèles .nxm de NexOS. Le modèle GGUF
+Qwen2.5 utilisé dans la démonstration hôte exige un portage distinct. Le
+client HTTPS sortant nécessaire à la recherche Web et le parcours
+d’installation déclenché depuis le chat restent à développer pour cette
+configuration. Le démarrage et le benchmark sur le Pi 4 physique restent à
+valider. [Guide d’installation](docs/INSTALLATION.md)
+
 ## NexOS Control et assistant conversationnel
 
 NexOS Control s’exécute sur votre machine, qui peut joindre le serveur NexOS.
