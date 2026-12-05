@@ -7,7 +7,6 @@ use alloc::collections::VecDeque;
 use core::cell::RefCell;
 use core::ptr::{read_volatile, write_volatile};
 
-pub const BCM2711_RNG200_DEFAULT_BASE: usize = 0xFE10_4000;
 
 const RNG_CTRL_OFFSET: usize = 0x00;
 const RNG_SOFT_RESET_OFFSET: usize = 0x04;

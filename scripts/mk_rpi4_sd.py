@@ -5,12 +5,10 @@ Generates a standard-compliant FAT32 volume (>= 65,525 data clusters) inside
 a 512 MiB MBR disk image (Partition 1 active, type 0x0C, 1 MiB aligned at LBA 2048).
 
 Optionally embeds the NexOS Control web bundle (flat files, 8.3 names) from a
-directory (e.g. build/control) so the Web Admin can serve it from /disk/control/.
+directory (e.g. build/control) so the Web Admin can serve it at /control/.
 
-STATUS: Image structure is verified against FAT32 specification on host & CI.
-Physical Raspberry Pi 4 boot requires copying Raspberry Pi Foundation proprietary
-boot firmware files (`start4.elf`, `fixup4.dat`, `bcm2711-rpi-4-b.dtb`) onto this
-FAT32 boot partition; those proprietary blobs are not redistributed by NexOS.
+Use --firmware-dir to add the four files needed for Raspberry Pi firmware boot.
+Physical boot remains to be verified.
 """
 
 from __future__ import annotations
@@ -19,9 +17,9 @@ import argparse
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
-import struct
 
 
 README_FIRMWARE = b"""NexOS Raspberry Pi 4 (BCM2711) Boot Partition
@@ -29,10 +27,10 @@ README_FIRMWARE = b"""NexOS Raspberry Pi 4 (BCM2711) Boot Partition
 
 This FAT32 boot partition contains:
   - kernel8.img  (NexOS AArch64 kernel Image for BCM2711, loaded at 0x80000)
-  - config.txt   (arm_64bit=1, enable_uart=1, gpu_mem=16, kernel=kernel8.img)
+  - config.txt   (arm_64bit=1, enable_uart=1, gpu_mem=64, kernel=kernel8.img)
   - cmdline.txt  (headless UART kernel command line)
   - NexOS Control web bundle (index.html + js/css), served by the Web Admin
-    at http://<pi-ip>/control/ (embedded fallback dashboard at /)
+    at https://<pi-ip>/control/ (embedded fallback dashboard at /)
 
 REQUIRED PROPRIETARY FIRMWARE (NOT REDISTRIBUTED):
 To boot on a physical Raspberry Pi 4 Model B, copy the official Raspberry Pi
@@ -41,6 +39,7 @@ this partition:
   - start4.elf
   - fixup4.dat
   - bcm2711-rpi-4-b.dtb
+  - overlays/disable-bt.dtbo
 
 STATUS: Build-verified & FAT32 structure-verified on host; NOT YET EXECUTED ON PHYSICAL PI 4 HARDWARE.
 """

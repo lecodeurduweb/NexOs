@@ -48,8 +48,8 @@ uart_2ndstage=1
 # Image noyau explicite
 kernel=kernel8.img
 
-# Split GPU minimal pour serveur headless (libère le maximum de RAM < 1 Go)
-gpu_mem=16
+# Réserve requise pour le couple standard start4.elf / fixup4.dat
+gpu_mem=64
 
 # Désactive le Bluetooth sur PL011 et route UART0 (PL011) sur GPIO 14/15 ALT0
 dtoverlay=disable-bt

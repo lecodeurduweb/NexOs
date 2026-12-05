@@ -15,7 +15,8 @@ use core::sync::atomic::{compiler_fence, Ordering};
 
 use crate::arch::timer;
 use crate::drivers::dtb::DeviceTreeInfo;
-use crate::drivers::rng_bcm2711::{Bcm2711Rng200, BCM2711_RNG200_DEFAULT_BASE};
+#[cfg(feature = "board-rpi4")]
+use crate::drivers::rng_bcm2711::Bcm2711Rng200;
 use crate::drivers::virtio::rng::VirtioRng;
 use crate::klog;
 use crate::log::LogLevel;
@@ -272,19 +273,20 @@ pub fn init(dtb: &DeviceTreeInfo) -> Result<EntropySource, CsprngError> {
         }
     }
 
-    // 3. Try BCM2711 RNG200 on Raspberry Pi 4
+    // The Device Tree parser omits disabled nodes. Do not probe a fixed
+    // MMIO address when firmware indicates the hardware is unavailable.
     #[cfg(feature = "board-rpi4")]
     if src == EntropySource::Unseeded {
-        let base = dtb.rng200_base.unwrap_or(BCM2711_RNG200_DEFAULT_BASE as u64) as usize;
-        let mut hrng = Bcm2711Rng200::new(base);
-        if hrng.init().is_ok()
-            && hrng.read_bytes(&mut seed).unwrap_or(0) >= 32
-            && check_entropy_health(&seed).is_ok()
-        {
-            src = EntropySource::Bcm2711Rng200;
+        if let Some(base) = dtb.rng200_base {
+            let mut hrng = Bcm2711Rng200::new(base as usize);
+            if hrng.init().is_ok()
+                && hrng.read_bytes(&mut seed).unwrap_or(0) >= 32
+                && check_entropy_health(&seed).is_ok()
+            {
+                src = EntropySource::Bcm2711Rng200;
+            }
         }
     }
-    let _ = (Bcm2711Rng200::new, BCM2711_RNG200_DEFAULT_BASE);
 
     if src == EntropySource::Unseeded {
         zeroize_bytes(&mut seed);

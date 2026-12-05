@@ -104,23 +104,38 @@ import os, pty, select, subprocess, time
 master, slave = pty.openpty()
 proc = subprocess.Popen(["./run.sh"], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
 os.close(slave)
-buf = b""
-deadline = time.time() + 30
-while time.time() < deadline:
-    r, _, _ = select.select([master], [], [], 0.1)
-    if r:
-        buf += os.read(master, 4096)
-        if b"nexos#" in buf:
+buf = bytearray()
+
+def wait_for_prompt(start, command):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if b"nexos# " in buf[start:]:
+            return bytes(buf[start:]).decode("utf-8", errors="replace")
+        readable, _, _ = select.select([master], [], [], 0.1)
+        if readable:
+            try:
+                buf.extend(os.read(master, 4096))
+            except OSError:
+                break
+        if proc.poll() is not None:
             break
-for cmd in [b"uname\\n", b"info\\n", b"devs\\n", b"users\\n", b"ls /disk\\n", b"cat /disk/NEXOS.TXT\\n", b"mmaptest\\n", b"ipctest\\n", b"ai status\\n", b"ai ask nexos status\\n", b"ai bench\\n", b"ai unload\\n", b"ai load /disk/BAD.GGF\\n", b"ai load /disk/CORRUPT.NXM\\n", b"ai load /disk/MODEL.NXM\\n", b"services\\n", b"exit\\n"]:
-    os.write(master, cmd)
-    time.sleep(0.35)
-    while True:
-        r, _, _ = select.select([master], [], [], 0.15)
-        if not r: break
-        buf += os.read(master, 4096)
-proc.terminate(); proc.wait()
-txt = buf.decode("utf-8", errors="replace")
+    uart = bytes(buf[-8000:]).decode("utf-8", errors="replace")
+    raise AssertionError(f"Missing UART prompt after {command!r}. QEMU exit={proc.poll()}\\n{uart}")
+
+try:
+    wait_for_prompt(0, "boot")
+    for cmd in [b"uname", b"info", b"devs", b"users", b"ls /disk", b"cat /disk/NEXOS.TXT", b"mmaptest", b"ipctest", b"ai status", b"ai ask nexos status", b"ai bench", b"ai unload", b"ai load /disk/BAD.GGF", b"ai load /disk/CORRUPT.NXM", b"ai load /disk/MODEL.NXM", b"services"]:
+        start = len(buf)
+        os.write(master, cmd + b"\\n")
+        response = wait_for_prompt(start, cmd)
+        if cmd == b"info":
+            assert "el0-probe" not in response, "Exited el0-probe leaked in task table!"
+    os.write(master, b"exit\\n")
+finally:
+    proc.terminate()
+    proc.wait(timeout=10)
+    os.close(master)
+txt = bytes(buf).decode("utf-8", errors="replace")
 assert "source=virtio-rng" in txt, "CSPRNG not seeded from VirtIO-RNG!"
 assert "CSPRNG self-test OK" in txt
 assert "BCM2711 RNG200 [mock] OK" in txt
@@ -139,7 +154,6 @@ assert "IPv6 link-local & ICMPv6 self-test OK" in txt
 assert "TLS 1.3 crypto self-test OK" in txt
 assert "[EL0-probe] Syscall EFAULT & W^X checks OK." in txt
 assert "Stage 9 EL0->EL1 isolation verified" in txt
-assert "el0-probe" not in txt.split("nexos# info")[1].split("nexos# devs")[0], "Exited el0-probe leaked in task table!"
 assert "FAT32 write+readback+mkdir/rm+sync verified" in txt
 assert "Stage 12 verified" in txt
 assert "AArch64 NEON SIMD kernels verified" in txt
