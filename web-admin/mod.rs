@@ -638,7 +638,7 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
                     "\"heap_used_bytes\":{},\"heap_mapped_bytes\":{},\"heap_active_allocs\":{},",
                     "\"cache_hits\":{},\"cache_misses\":{},\"disk_mounted\":{},",
                     "\"net_ip\":\"{}\",\"net_ipv6\":\"{}\",\"net_rx_packets\":{},\"net_tx_packets\":{},",
-                    "\"tasks_total\":{},\"ctx_switches\":{},\"services_total\":{},\"auth_user\":\"{}\",\"auth_role\":\"{}}}\n"
+                    "\"tasks_total\":{},\"ctx_switches\":{},\"services_total\":{},\"auth_user\":\"{}\",\"auth_role\":\"{}\"}}\n"
                 ),
                 json_escape(crate::arch::boards::active::BOARD_NAME),
                 json_escape(dtb_model),
@@ -741,7 +741,7 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
                     http_response("200 OK", "application/json", None, body.as_bytes())
                 }
                 Ok(None) => {
-                    let body = format!("{{\"stopped\":\"{}}}\n", json_escape(&svc_name));
+                    let body = format!("{{\"stopped\":\"{}\"}}\n", json_escape(&svc_name));
                     http_response("200 OK", "application/json", None, body.as_bytes())
                 }
                 Err(e) => {
@@ -946,7 +946,7 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
             match security::create_user(&u, &p, role) {
                 Ok(()) => {
                     let body = format!(
-                        "{{\"created\":\"{}\",\"role\":\"{}}}\n",
+                        "{{\"created\":\"{}\",\"role\":\"{}\"}}\n",
                         json_escape(&u),
                         role.as_str()
                     );
@@ -979,7 +979,7 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
             };
             match security::delete_user(&u) {
                 Ok(()) => {
-                    let body = format!("{{\"deleted\":\"{}}}\n", json_escape(&u));
+                    let body = format!("{{\"deleted\":\"{}\"}}\n", json_escape(&u));
                     http_response("200 OK", "application/json", None, body.as_bytes())
                 }
                 Err(e) => {
