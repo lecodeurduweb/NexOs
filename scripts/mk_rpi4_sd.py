@@ -111,19 +111,11 @@ def make_fat32_boot_partition(
     bpb[64] = 0x80
     bpb[66] = 0x29
     struct.pack_into("<I", bpb, 67, 0x20261128)
-    bpb[71:82] = b"NEXOS_BOOT "
+    bpb[71:82] = b"NO NAME    "
     bpb[82:90] = b"FAT32   "
     bpb[510:512] = b"\x55\xAA"
     buf[0:512] = bpb
     buf[6 * 512 : 7 * 512] = bpb
-
-    fsinfo = bytearray(512)
-    struct.pack_into("<I", fsinfo, 0, 0x41615252)
-    struct.pack_into("<I", fsinfo, 484, 0x61417272)
-    struct.pack_into("<I", fsinfo, 488, 0xFFFFFFFF)
-    struct.pack_into("<I", fsinfo, 492, 3)
-    fsinfo[510:512] = b"\x55\xAA"
-    buf[512:1024] = fsinfo
 
     fat_bytes = bytearray(fat_size_sectors * 512)
     struct.pack_into("<I", fat_bytes, 0, 0x0FFFFFF8)
@@ -154,6 +146,15 @@ def make_fat32_boot_partition(
         struct.pack_into("<H", ent, 26, first_cluster & 0xFFFF)
         struct.pack_into("<I", ent, 28, len(payload))
         buf[root_off + idx * 32 : root_off + (idx + 1) * 32] = ent
+
+    fsinfo = bytearray(512)
+    struct.pack_into("<I", fsinfo, 0, 0x41615252)
+    free_clusters = count_of_clusters - (next_cluster - 2)
+    next_free = next_cluster if free_clusters else 0xFFFFFFFF
+    struct.pack_into("<III", fsinfo, 484, 0x61417272, free_clusters, next_free)
+    struct.pack_into("<I", fsinfo, 508, 0xAA550000)
+    buf[512:1024] = fsinfo
+    buf[7 * 512:8 * 512] = fsinfo
 
     for f in range(num_fats):
         off = (reserved_sectors + f * fat_size_sectors) * 512

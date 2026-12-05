@@ -53,6 +53,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            dosfstools \
             gcc-aarch64-linux-gnu \
             binutils-aarch64-linux-gnu \
             qemu-system-arm \
@@ -119,6 +120,9 @@ jobs:
             test -s build/rpi4/nexos-rpi4-sd.img
             python3 scripts/verify_rpi4_sd.py --self-test
             python3 scripts/verify_rpi4_sd.py build/rpi4/nexos-rpi4-sd.img build/rpi4/kernel8.img
+            dd if=build/rpi4/nexos-rpi4-sd.img of=build/rpi4/boot-partition.fat bs=1M skip=1 conv=sparse status=none
+            fsck.fat -n build/rpi4/boot-partition.fat
+            rm build/rpi4/boot-partition.fat
             sha256sum build/rpi4/nexos-rpi4-sd.img build/rpi4/kernel8.img | tee logs/rpi4-sha256.log
             echo "RPi4 artifacts & SD image: PASS (Physical board boot: NOT TESTED ON HARDWARE)"
           } 2>&1 | tee logs/rpi4-artifacts.log
