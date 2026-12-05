@@ -11,8 +11,8 @@ uart_2ndstage=1
 # Explicit kernel image name
 kernel=kernel8.img
 
-# Minimize GPU memory split for headless server (16 MiB minimum for VideoCore)
-gpu_mem=16
+# Use the standard start4.elf / fixup4.dat firmware pair.
+gpu_mem=64
 
 # Keep BCM2711 in 35-bit low peripheral mode (peripherals at 0xFE000000)
 # Do not enable arm_peri_high unless kernel board base is updated accordingly.

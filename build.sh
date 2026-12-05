@@ -88,12 +88,15 @@ build_rpi4() {
 }
 
 build_sd() {
-    if [[ ! -f "build/rpi4/kernel8.img" ]]; then
-        build_rpi4
-    fi
+    build_rpi4
     build_control
-    echo "==> Building Raspberry Pi 4 MBR + FAT32 SD Card Image (with NexOS Control bundle)..."
-    python3 scripts/mk_rpi4_sd.py build/rpi4/kernel8.img arch/arm64/boards/rpi4/config.txt build/rpi4/nexos-rpi4-sd.img build/control
+    local -a firmware_args=()
+    if [[ -n "${NEXOS_RPI4_FIRMWARE_DIR:-}" ]]; then
+        firmware_args+=(--firmware-dir "$NEXOS_RPI4_FIRMWARE_DIR")
+    fi
+    echo "==> Building Raspberry Pi 4 MBR + FAT32 SD Card Image..."
+    python3 scripts/mk_rpi4_sd.py build/rpi4/kernel8.img build/rpi4/config.txt \
+        build/rpi4/nexos-rpi4-sd.img build/control "${firmware_args[@]}"
     ls -lh build/rpi4/nexos-rpi4-sd.img
 }
 

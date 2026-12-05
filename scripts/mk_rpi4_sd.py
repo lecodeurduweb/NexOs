@@ -15,9 +15,13 @@ FAT32 boot partition; those proprietary blobs are not redistributed by NexOS.
 
 from __future__ import annotations
 
+import argparse
 import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import struct
-import sys
 
 
 README_FIRMWARE = b"""NexOS Raspberry Pi 4 (BCM2711) Boot Partition
@@ -164,6 +168,7 @@ def build_rpi4_sd_image(
     config_path: str,
     out_path: str,
     control_dir: str | None = None,
+    firmware_dir: Path | None = None,
 ) -> None:
     with open(kernel8_path, "rb") as f:
         kernel8_bytes = f.read()
@@ -180,6 +185,15 @@ def build_rpi4_sd_image(
     if len(kernel8_bytes) + control_bytes + 1024 * 1024 > part_sectors * 512:
         raise ValueError("kernel8.img + control bundle exceed 512 MiB boot partition size")
 
+    firmware_files = ("start4.elf", "fixup4.dat", "bcm2711-rpi-4-b.dtb", "overlays/disable-bt.dtbo")
+    if firmware_dir is not None:
+        for name in firmware_files:
+            path = firmware_dir / name
+            if not path.is_file() or path.stat().st_size == 0:
+                raise ValueError(f"Missing or empty Raspberry Pi firmware file: {path}")
+        if not shutil.which("mcopy") or not shutil.which("mmd"):
+            raise ValueError("Install mtools to include Raspberry Pi firmware")
+
     disk = bytearray(total_sectors * 512)
 
     mbr = bytearray(512)
@@ -195,15 +209,27 @@ def build_rpi4_sd_image(
         (b"KERNEL8 IMG", kernel8_bytes),
         (b"CONFIG  TXT", config_bytes),
         (b"CMDLINE TXT", cmdline_bytes),
-        (b"README  TXT", README_FIRMWARE),
+        (b"README  TXT", README_FIRMWARE if firmware_dir is None else
+         b"Raspberry Pi 4 firmware included. Physical boot still to verify.\n"),
     ]
     files.extend(control_files)
     fat = make_fat32_boot_partition(part_sectors, files)
     disk[part_start * 512 : part_start * 512 + len(fat)] = fat
 
-    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    with open(out_path, "wb") as f:
-        f.write(disk)
+    output = Path(out_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        image = Path(temp) / "sd.img"
+        image.write_bytes(disk)
+        if firmware_dir is not None:
+            volume = f"{image}@@{part_start * 512}"
+            subprocess.run(["mmd", "-i", volume, "::/overlays"], check=True)
+            for name in firmware_files:
+                subprocess.run(
+                    ["mcopy", "-i", volume, str((firmware_dir / name).resolve()), "::/" + name],
+                    check=True,
+                )
+        os.replace(image, output)
     print(
         f"Created RPi4 MBR+FAT32 SD image at {out_path} ({len(disk) // (1024 * 1024)} MiB, "
         f"kernel8.img={len(kernel8_bytes)} B, control_files={len(control_files)}/{control_bytes} B)"
@@ -211,8 +237,11 @@ def build_rpi4_sd_image(
 
 
 if __name__ == "__main__":
-    k8 = sys.argv[1] if len(sys.argv) > 1 else "build/rpi4/kernel8.img"
-    cfg = sys.argv[2] if len(sys.argv) > 2 else "arch/arm64/boards/rpi4/config.txt"
-    out = sys.argv[3] if len(sys.argv) > 3 else "build/rpi4/nexos-rpi4-sd.img"
-    ctl = sys.argv[4] if len(sys.argv) > 4 else None
-    build_rpi4_sd_image(k8, cfg, out, ctl)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kernel", nargs="?", default="build/rpi4/kernel8.img")
+    parser.add_argument("config", nargs="?", default="arch/arm64/boards/rpi4/config.txt")
+    parser.add_argument("output", nargs="?", default="build/rpi4/nexos-rpi4-sd.img")
+    parser.add_argument("control", nargs="?", help="Directory containing the NexOS Control bundle")
+    parser.add_argument("--firmware-dir", type=Path, help="Local Raspberry Pi firmware boot directory")
+    args = parser.parse_args()
+    build_rpi4_sd_image(args.kernel, args.config, args.output, args.control, args.firmware_dir)
