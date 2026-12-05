@@ -1,0 +1,583 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NexOS Control</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg:#0b0e18; --card:#141a29; --field:#0f1422; --bd:#29324a;
+  --fg:#edf0fb; --mut:#a5afc7; --acc:#b3b0ff; --ok:#89e2bd; --warn:#f3c987; --bad:#ff9da8;
+  font:15px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+}
+* {box-sizing:border-box}
+body {margin:0;min-height:100vh;background:radial-gradient(ellipse at 75% 0%,#1b2140 0,transparent 560px),var(--bg);background-repeat:no-repeat;color:var(--fg)}
+button,input,select,textarea {font:inherit;color:inherit;background:var(--field);border:1px solid var(--bd);border-radius:9px;padding:8px 11px;max-width:100%}
+button {cursor:pointer;background:#20283d}
+button:hover:not(:disabled) {border-color:var(--acc)}
+button:disabled {opacity:.55;cursor:default}
+:focus-visible {outline:2px solid var(--acc);outline-offset:3px}
+h1,h2,h3,p {margin:0}
+h1,h2,h3 {line-height:1.2}
+p+p {margin-top:8px}
+.wrap {width:min(100%,1250px);margin:auto;padding:21px clamp(14px,4vw,48px) 36px}
+.top {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 0 17px;border-bottom:1px solid var(--bd);margin-bottom:20px}
+.identity {display:flex;align-items:center;gap:11px;min-width:0}
+.brand-mark {flex:none;display:grid;place-items:center;width:40px;height:40px;border-radius:12px;background:#b4aaff;color:#171730;font-weight:850;font-size:21px}
+.brand {font-weight:760;font-size:17px;letter-spacing:-.02em}
+.sub,.mut {color:var(--mut)}
+.sub {font-size:12px;overflow-wrap:anywhere}
+.top .row {justify-content:flex-end;margin-bottom:0}
+.tag {padding:4px 8px;border:1px solid var(--bd);border-radius:7px;font-size:12px;color:var(--mut)}
+.dash-layout {display:grid;grid-template-columns:185px minmax(0,1fr);gap:23px}
+.dash-layout aside {min-width:0}
+.tabs {display:grid;gap:5px;margin-top:12px}
+.tab {text-align:left;color:var(--mut);background:transparent;border-color:transparent}
+.tab.active {background:#292c4b;border-color:#494a79;color:#e0dfff}
+#nav-search {width:100%;min-width:0}
+.workspace {min-width:0}
+.card {padding:clamp(15px,3vw,26px);border:1px solid var(--bd);border-radius:15px;background:var(--card);margin-bottom:14px;min-width:0;overflow:auto}
+.feature {position:relative;overflow:hidden;padding:clamp(21px,5vw,39px);min-height:180px;display:grid;align-content:center;gap:11px;border:1px solid #474673;border-radius:17px;background:linear-gradient(112deg,#27274e,#393563 66%,#444176);margin-bottom:16px}
+.feature > * {position:relative;z-index:1}
+.feature:after {content:"";position:absolute;inset:-25% -4% -45% 56%;opacity:.48;transform:rotate(-18deg);background:repeating-linear-gradient(90deg,transparent 0 24px,#8f88d0 25px 26px),repeating-linear-gradient(0deg,transparent 0 24px,#8f88d0 25px 26px);mask-image:radial-gradient(ellipse,#000,transparent 73%)}
+.feature h1 {font-size:clamp(28px,5vw,43px);letter-spacing:-.045em}
+.feature p {color:#d1cee9}
+.feature button {justify-self:start;margin-top:6px}
+.grid {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px}
+.kpi {display:grid;gap:6px;min-height:96px;padding:13px;border:1px solid var(--bd);border-radius:13px;background:var(--card)}
+.kpi .lbl {color:var(--mut);font-size:13px}
+.kpi .val {font-size:clamp(16px,2.4vw,21px);font-weight:700;overflow-wrap:anywhere}
+.btn-acc {background:#b4aaff;color:#191630;border-color:transparent;font-weight:750}
+.btn-bad {background:#3e2639;color:#ffd9df}
+.row {display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+.ok {color:var(--ok)} .warn {color:var(--warn)} .bad {color:var(--bad)}
+.hide,[hidden] {display:none!important}
+table {border-collapse:collapse;width:100%;font-size:13px}
+th,td {padding:9px;text-align:left;border-bottom:1px solid var(--bd)}
+th {color:var(--mut);font-weight:650}
+pre {padding:12px;border:1px solid var(--bd);border-radius:10px;background:var(--field);max-height:300px;overflow:auto;margin:8px 0 0}
+details {margin-top:13px;color:var(--mut)}
+summary {cursor:pointer}
+.auth-box,#boot-interview {max-width:620px;margin:36px auto}
+.auth-box h3,#boot-title {font-size:24px;letter-spacing:-.03em;margin-bottom:13px}
+.auth-box p {margin-bottom:14px}
+#boot-interview textarea,#ai-prompt {width:100%;resize:vertical}
+#boot-question {margin:14px 0;overflow-wrap:anywhere}
+#boot-review {white-space:pre-wrap;overflow-wrap:anywhere}
+#ai-dialogue {display:grid;gap:10px;align-content:start;min-height:150px;max-height:370px;overflow:auto;margin:13px 0;padding:13px;border:1px solid var(--bd);border-radius:12px;background:var(--field)}
+#ai-dialogue:empty::before {content:"Pose une question à l’assistant.";color:var(--mut)}
+.message {max-width:min(91%,680px);width:fit-content;padding:9px 13px;border:1px solid var(--bd);background:#202a42;border-radius:12px;white-space:pre-wrap;overflow-wrap:anywhere}
+.message.user {justify-self:end;background:#322d54}
+.message strong {display:block;font-size:12px;color:#c5c6e8;margin-bottom:4px}
+.app-picker {padding:13px;background:var(--field);border:1px dashed #49516c;border-radius:12px;margin:12px 0}
+@media (max-width:800px) {
+  .dash-layout {grid-template-columns:minmax(0,1fr);gap:14px}
+  .tabs {display:flex;overflow:auto}
+  .tab {white-space:nowrap;flex:none}
+}
+@media (max-width:540px) {
+  .top {flex-wrap:wrap}
+  .top .row {justify-content:flex-start}
+  .grid {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .wrap {padding-top:13px}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="identity"><span class="brand-mark" aria-hidden="true">N</span><div><div class="brand">NexOS Control</div><div class="sub" id="hdr-sub">Console ARM64</div></div></div>
+    <div class="row hide" id="hdr-ctrls">
+      <span class="tag" id="hdr-user">-</span>
+      <button onclick="refreshAll()">Actualiser</button>
+      <button onclick="logout()">Déconnexion</button>
+    </div>
+  </div>
+
+  <div id="setup-view" class="card auth-box hide">
+    <h3>Créer le compte administrateur</h3>
+    <p class="mut">Saisis le jeton de première configuration affiché sur la console série du Pi.</p>
+    <div class="row"><input id="st-tok" placeholder="UART setup token (24 hex)" style="width:100%"></div>
+    <div class="row"><input id="st-user" placeholder="Admin username" value="admin" style="width:100%"></div>
+    <div class="row"><input id="st-pass" type="password" placeholder="Password (min 8 chars)" style="width:100%"></div>
+    <button class="btn-acc" onclick="submitSetup()" style="width:100%">Créer le compte</button>
+    <div id="st-msg" class="sub" style="margin-top:8px"></div>
+  </div>
+
+  <div id="login-view" class="card auth-box hide">
+    <h3>Connexion à NexOS</h3>
+    <div class="row"><input id="lg-user" placeholder="Identifiant" style="width:100%"></div>
+    <div class="row"><input id="lg-pass" type="password" placeholder="Mot de passe" style="width:100%"></div>
+    <button class="btn-acc" onclick="submitLogin()" style="width:100%">Se connecter</button>
+    <div id="lg-msg" class="sub" style="margin-top:8px"></div>
+  </div>
+
+  <section id="boot-interview" class="card hide" aria-labelledby="boot-title">
+    <h2 id="boot-title">Première configuration avec NexOS AI</h2>
+    <p id="boot-progress" class="mut"></p>
+    <p id="boot-info" class="mut">Le modèle du Pi pose les questions. Ne saisis ni mot de passe ni clé.</p>
+    <h3 id="boot-question" tabindex="-1"></h3>
+    <pre id="boot-review" class="hide"></pre>
+    <form id="boot-answer-form" class="hide">
+      <textarea id="boot-answer" rows="3" maxlength="160" required aria-label="Ta réponse"></textarea>
+      <button id="boot-next" type="submit" class="btn-acc">Répondre</button>
+    </form>
+    <p id="boot-status" class="mut" role="status"></p>
+    <div class="row">
+      <button id="boot-retry" type="button" class="hide">Réessayer</button>
+      <button id="boot-finish" type="button" class="btn-acc hide">Terminer l’entretien</button>
+      <button id="boot-later" type="button">Plus tard</button>
+    </div>
+  </section>
+  <div id="dash-view" class="hide">
+    <div class="dash-layout">
+    <aside>
+    <form role="search" id="nav-form">
+      <input id="nav-search" type="search" aria-label="Rechercher une rubrique" placeholder="Rechercher…">
+    </form>
+    <nav class="tabs" aria-label="Navigation principale">
+      <button class="tab active" aria-current="page" data-section="overview" onclick="showTab('overview',this)">Vue d’ensemble</button>
+      <button class="tab" data-section="svc" onclick="showTab('svc',this)">Services</button>
+      <button class="tab" data-section="tasks" onclick="showTab('tasks',this)">Processus</button>
+      <button class="tab" data-section="vfs" onclick="showTab('vfs',this)">Stockage</button>
+      <button class="tab" data-section="net" onclick="showTab('net',this)">Réseau</button>
+      <button class="tab" data-section="ai" onclick="showTab('ai',this)">Assistant IA</button>
+      <button class="tab" data-section="apps" onclick="showTab('apps',this)">Applications</button>
+      <button class="tab" data-section="users" onclick="showTab('users',this)">Comptes</button>
+      <button class="tab" data-section="logs" onclick="showTab('logs',this)">Journaux</button>
+    </nav>
+    </aside>
+    <main class="workspace">
+    <section id="tab-overview" aria-label="Vue d’ensemble">
+      <div class="feature">
+        <h1>Votre serveur NexOS</h1>
+        <p id="server-summary"></p>
+        <button type="button" class="btn-acc" data-go="ai">Ouvrir l’assistant IA</button>
+      </div>
+      <div class="grid" id="kpis"></div>
+    </section>
+    <div id="tab-svc" class="card hide">
+      <table><thead><tr><th>Service</th><th>State</th><th>PID</th><th>Restarts</th><th>Description</th><th>Actions</th></tr></thead><tbody id="svc-body"></tbody></table>
+    </div>
+    <div id="tab-tasks" class="card hide">
+      <table><thead><tr><th>PID</th><th>Name</th><th>EL</th><th>Prio</th><th>State</th><th>CPU</th><th>Ticks</th><th>Switches</th></tr></thead><tbody id="task-body"></tbody></table>
+    </div>
+    <div id="tab-vfs" class="card hide">
+      <div class="row"><input id="vfs-path" value="/disk" style="min-width:220px"><button class="btn-acc" onclick="loadVfs()">List</button><span id="vfs-stat" class="mut"></span></div>
+      <table><thead><tr><th>Name</th><th>Type</th><th>Size</th><th>Action</th></tr></thead><tbody id="vfs-body"></tbody></table>
+      <div class="row" style="margin-top:12px"><input id="wr-path" placeholder="/ram/note.txt" style="min-width:220px"><button onclick="writeVfs()">Write File</button></div>
+      <textarea id="vfs-content" rows="4" style="width:100%" placeholder="File contents preview or editor"></textarea>
+    </div>
+    <div id="tab-net" class="card hide"><pre id="net-pre"></pre></div>
+    <div id="tab-ai" class="card hide">
+      <div class="row">
+        <h2>Assistant IA</h2>
+        <button type="button" data-go="apps">Installer une application</button>
+      </div>
+      <details><summary>Modèle et diagnostics</summary><div class="row">
+        <input id="ai-mpath" value="/disk/MODEL.NXM" style="min-width:200px">
+        <button class="btn-acc" onclick="aiLoad()">Charger</button>
+        <button onclick="aiUnload()">Décharger</button>
+        <button onclick="aiBench()">Mesurer le débit</button>
+      </div>
+      <pre id="ai-pre"></pre></details>
+      <button id="boot-start" type="button" class="hide">Reprendre la première configuration</button>
+      <p class="mut" id="ai-model-status" role="status"></p>
+      <div id="ai-dialogue" role="log" aria-label="Conversation avec le modèle embarqué"></div>
+      <form id="ai-chat">
+        <div class="row">
+          <textarea id="ai-prompt" required rows="2" maxlength="400" aria-label="Votre message" placeholder="Votre message…"></textarea>
+          <button type="submit" class="btn-acc" id="ai-send">Envoyer</button>
+          <button type="button" id="ai-clear">Nouvelle conversation</button>
+          <span id="ai-chat-status" role="status" class="mut"></span>
+        </div>
+      </form>
+
+    </div>
+    <div id="tab-apps" class="card hide">
+      <h3>Applications NexOS</h3>
+      <p class="mut">Installe un paquet NexOS .NAP compilé et vérifié. La sortie de l’application apparaît sur la console série.</p>
+      <form class="row app-picker" id="app-install">
+        <label>Paquet <input id="app-file" type="file" accept=".nap" required></label>
+        <button id="app-install-button" type="submit" class="btn-acc">Installer</button>
+      </form>
+      <p id="app-status" role="status"></p>
+      <p id="app-running"></p>
+      <div id="app-list" class="row"></div>
+      <button id="app-stop" type="button" class="hide">Arrêter l’application</button>
+    </div>
+    <div id="tab-users" class="card hide">
+      <div class="row">
+        <input id="u-name" placeholder="username"><input id="u-pass" type="password" placeholder="password (>=8)">
+        <select id="u-role"><option>viewer</option><option>operator</option><option>ai-agent</option><option>admin</option></select>
+        <button class="btn-acc" onclick="createUser()">Create User</button>
+      </div>
+      <table><thead><tr><th>User</th><th>Role</th><th>Fails</th><th>Locked</th><th>Action</th></tr></thead><tbody id="usr-body"></tbody></table>
+      <h4>Security Audit Events</h4><pre id="audit-pre"></pre>
+    </div>
+    <div id="tab-logs" class="card hide"><pre id="logs-pre"></pre></div>
+    </main>
+    </div>
+  </div>
+</div>
+<script>
+const S=sessionStorage;let curTab='overview';
+let aiTurns=[], aiSession=0, aiAbort=null;
+let interview=null, dashboardTimer=null, bootPending=false;
+const el=id=>document.getElementById(id);
+const show=(id,visible)=>el(id).classList.toggle('hide',!visible);
+const navSearch=document.getElementById('nav-search');
+const navTabs=[...document.querySelectorAll('.tab[data-section]')];
+const sectionTerms={overview:'tableau de bord système mémoire ram cpu serveur',svc:'services',tasks:'processus tâches',vfs:'stockage disque fichiers',net:'réseau ip',ai:'assistant chat modèle',apps:'applications installer paquet',users:'utilisateurs sécurité',logs:'journaux console'};
+function normalized(value){return value.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');}
+document.querySelectorAll('[data-go]').forEach(button=>button.addEventListener('click',()=>{
+  const target=navTabs.find(tab=>tab.dataset.section===button.dataset.go);
+  if(target){navSearch.value='';navSearch.dispatchEvent(new Event('input'));target.click();target.focus();}
+}));
+window.addEventListener('keydown',event=>{
+  if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'&&!el('dash-view').classList.contains('hide')){
+    event.preventDefault();navSearch.focus();navSearch.select();
+  }
+});
+navSearch.addEventListener('input',()=>{
+  const text=normalized(navSearch.value.trim());
+  navTabs.forEach(btn=>{btn.hidden=!normalized(btn.textContent+' '+sectionTerms[btn.dataset.section]).includes(text);});
+});
+document.getElementById('nav-form').addEventListener('submit',event=>{
+  event.preventDefault();
+  const match=navTabs.find(btn=>!btn.hidden);
+  if(match){navSearch.value='';navSearch.dispatchEvent(new Event('input'));match.click();match.focus();}
+});
+document.getElementById('ai-chat').addEventListener('submit',aiInfer);
+document.getElementById('ai-clear').addEventListener('click',clearChat);
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function hdr(){const t=S.getItem('nx_tok');return t?{'Authorization':'Bearer '+t}:{};}
+async function api(u,opt={}){opt.headers=Object.assign({},hdr(),opt.headers||{});const r=await fetch(u,opt);if(r.status===401){logout();throw new Error('401');}return r;}
+async function init(){
+  const r=await fetch('/api/v1/setup/status');const st=await r.json();
+  if(st.needs_setup){document.getElementById('setup-view').classList.remove('hide');return;}
+  if(S.getItem('nx_tok')){await resumeSession();}else{document.getElementById('login-view').classList.remove('hide');}
+}
+async function submitSetup(){
+  const body=JSON.stringify({token:document.getElementById('st-tok').value.trim(),username:document.getElementById('st-user').value.trim(),password:document.getElementById('st-pass').value});
+  const r=await fetch('/api/v1/setup',{method:'POST',headers:{'Content-Type':'application/json'},body});
+  const j=await r.json();const m=document.getElementById('st-msg');
+  if(r.ok){m.textContent='Admin created. Please log in.';document.getElementById('setup-view').classList.add('hide');document.getElementById('login-view').classList.remove('hide');}
+  else{m.textContent='Error: '+(j.error||r.status);}
+}
+async function submitLogin(){
+  const u=document.getElementById('lg-user').value.trim(),p=document.getElementById('lg-pass').value;
+  const r=await fetch('/api/login',{method:'POST',headers:{'Authorization':'Basic '+btoa(u+':'+p)}});
+  const m=document.getElementById('lg-msg');
+  if(r.ok){const j=await r.json();S.setItem('nx_tok',j.token);S.setItem('nx_usr',j.username+' ('+j.role+')');await resumeSession();}
+  else{m.textContent='Authentication failed ('+r.status+')';}
+}
+function stopInterview(){
+  interview=null;
+  show('boot-interview',false);
+  el('boot-answer').value='';
+  el('boot-question').textContent='';
+  el('boot-review').textContent='';
+}
+function logout(){
+  clearChat();
+  stopInterview();
+  bootPending=false;
+  clearInterval(dashboardTimer);
+  S.removeItem('nx_tok');
+  S.removeItem('nx_usr');
+  show('dash-view',false);
+  show('hdr-ctrls',false);
+  show('login-view',true);
+}
+async function resumeSession(){
+  const token=S.getItem('nx_tok');
+  try{
+    const response=await api('/api/v1/onboarding');
+    if(token!==S.getItem('nx_tok'))return;
+    if(response.status===403){showDash();return;}
+    if(!response.ok)throw new Error('État de configuration indisponible.');
+    const state=await response.json();
+    bootPending=!state.complete;
+    if(state.complete){showDash();return;}
+    clearInterval(dashboardTimer);
+    show('dash-view',false);
+    show('setup-view',false);
+    show('login-view',false);
+    show('hdr-ctrls',true);
+    el('hdr-user').textContent=S.getItem('nx_usr')||'authenticated';
+    show('boot-interview',true);
+    show('boot-answer-form',false);
+    show('boot-review',false);
+    show('boot-finish',false);
+    el('boot-progress').textContent='';
+    interview={steps:state.steps, turns:[], question:'', busy:false};
+    if(state.model_loaded){await loadQuestion();}
+    else{
+      el('boot-status').textContent='Charge un modèle .nxm dans la rubrique Assistant IA, puis relance l’entretien.';
+      show('boot-retry',true);
+    }
+  }catch(error){
+    if(token===S.getItem('nx_tok')){showDash();el('hdr-sub').textContent=error.message;}
+  }
+}
+async function loadQuestion(){
+  const current=interview;
+  if(!current||current.busy)return;
+  current.busy=true;
+  const step=current.turns.length;
+  const previous=current.turns[step-1]?.answer||'';
+  current.question='';
+  show('boot-retry',false);
+  show('boot-answer-form',false);
+  el('boot-progress').textContent='Question '+(step+1)+' sur '+current.steps;
+  el('boot-question').textContent='';
+  el('boot-status').textContent='NexOS AI prépare la question…';
+  try{
+    const response=await api('/api/v1/onboarding/question',{
+      method:'POST', body:new URLSearchParams({step:String(step),previous}),
+    });
+    const data=await response.json();
+    if(current!==interview)return;
+    if(!response.ok)throw new Error(data.error==='model_unavailable'
+      ? 'Le modèle .nxm est indisponible. Charge-le dans Assistant IA.'
+      : 'Le modèle n’a pas produit de question utilisable. Réessaie.');
+    current.question=data.question;
+    el('boot-question').textContent=current.question;
+    el('boot-status').textContent='';
+    show('boot-answer-form',true);
+    el('boot-question').focus();
+  }catch(error){
+    if(current===interview){el('boot-status').textContent=error.message;show('boot-retry',true);}
+  }finally{current.busy=false;}
+}
+el('boot-answer-form').addEventListener('submit',event=>{
+  event.preventDefault();
+  if(!interview||interview.busy||!interview.question)return;
+  const answer=el('boot-answer').value.trim().replace(/\s+/g,' ');
+  if(!answer)return;
+  if(new TextEncoder().encode(answer).length>320){
+    el('boot-status').textContent='Réduis la longueur de ta réponse.';
+    return;
+  }
+  interview.turns.push({question:interview.question,answer});
+  el('boot-answer').value='';
+  if(interview.turns.length<interview.steps){loadQuestion();return;}
+  show('boot-answer-form',false);
+  show('boot-review',true);
+  show('boot-finish',true);
+  el('boot-question').textContent='Récapitulatif';
+  el('boot-progress').textContent=interview.steps+' questions terminées';
+  el('boot-review').textContent=interview.turns.map(turn=>turn.question+'\n'+turn.answer).join('\n\n');
+  el('boot-status').textContent='Seule la fin de l’entretien est enregistrée sur le Pi.';
+  el('boot-question').focus();
+});
+el('boot-start').addEventListener('click',resumeSession);
+el('boot-retry').addEventListener('click',loadQuestion);
+el('boot-later').addEventListener('click',showDash);
+el('boot-finish').addEventListener('click',async()=>{
+  const current=interview;
+  if(!current||current.busy||current.turns.length!==current.steps)return;
+  current.busy=true;
+  el('boot-finish').disabled=true;
+  try{
+    const response=await api('/api/v1/onboarding',{method:'POST'});
+    if(current!==interview)return;
+    if(!response.ok)throw new Error('Impossible d’enregistrer la fin de l’entretien sur le disque.');
+    bootPending=false;
+    showDash();
+  }catch(error){
+    if(current===interview)el('boot-status').textContent=error.message;
+  }finally{
+    current.busy=false;
+    el('boot-finish').disabled=false;
+  }
+});
+function showDash(){
+  stopInterview();
+  show('setup-view',false);
+  show('login-view',false);
+  show('dash-view',true);
+  show('boot-start',bootPending);
+  show('hdr-ctrls',true);
+  el('hdr-user').textContent=S.getItem('nx_usr')||'authenticated';
+  refreshAll();
+  clearInterval(dashboardTimer);
+  dashboardTimer=setInterval(()=>{if(S.getItem('nx_tok'))refreshAll();},5000);
+}
+function showTab(t,btn){
+  curTab=t;
+  navTabs.forEach(tab=>{
+    tab.classList.toggle('active',tab===btn);
+    if(tab===btn)tab.setAttribute('aria-current','page');
+    else tab.removeAttribute('aria-current');
+    show('tab-'+tab.dataset.section,tab===btn);
+  });
+  refreshAll();
+}
+async function refreshAll(){
+  if(!S.getItem('nx_tok'))return;
+  const sys=await(await api('/api/v1/system')).json();
+  document.getElementById('hdr-sub').textContent=sys.board+' | '+sys.dtb_model+(sys.tls?' | TLS 1.3':' | HTTP');
+  el('server-summary').textContent=sys.dtb_model||sys.board;
+  document.getElementById('kpis').innerHTML=[
+    ['Temps de service',Math.floor(sys.uptime_ms/1000)+' s'],
+    ['Cœurs actifs',sys.online_cpus+'/'+sys.total_cpus+' actifs'],
+    ['Mémoire disponible',sys.ram_free_mib+'/'+sys.ram_total_mib+' Mio libres'],
+    ['Tas noyau',Math.round(sys.heap_used_bytes/1024)+' / '+Math.round(sys.heap_mapped_bytes/1024)+' KiB'],
+    ['Réseau',sys.net_ip+' (RX '+sys.net_rx_packets+' / TX '+sys.net_tx_packets+')'],
+    ['Tâches / changements de contexte',sys.tasks_total+' / '+sys.ctx_switches]
+  ].map(k=>`<div class="kpi"><div class="lbl">${esc(k[0])}</div><div class="val">${esc(k[1])}</div></div>`).join('');
+  if(curTab==='svc'){
+    const d=await(await api('/api/v1/services')).json();
+    document.getElementById('svc-body').innerHTML=d.services.map(s=>`<tr><td>${esc(s.name)}</td><td class="${s.state==='Running'?'ok':'warn'}">${esc(s.state)}</td><td>${s.pid??'-'}</td><td>${s.restarts}</td><td>${esc(s.description)}</td><td><button onclick="svcAct('start','${esc(s.name)}')">Start</button> <button onclick="svcAct('restart','${esc(s.name)}')">Restart</button> <button class="btn-bad" onclick="svcAct('stop','${esc(s.name)}')">Stop</button></td></tr>`).join('');
+  }else if(curTab==='tasks'){
+    const d=await(await api('/api/v1/tasks')).json();
+    document.getElementById('task-body').innerHTML=d.tasks.map(t=>`<tr><td>${t.id}</td><td>${esc(t.name)}</td><td>${esc(t.el)}</td><td>${t.prio}</td><td>${esc(t.state)}</td><td>${t.cpu}</td><td>${t.ticks}</td><td>${t.switches}</td></tr>`).join('');
+  }else if(curTab==='vfs'){await loadVfs();}
+  else if(curTab==='net'){document.getElementById('net-pre').textContent=JSON.stringify(await(await api('/api/v1/network')).json(),null,2);}
+  else if(curTab==='ai'){
+    const state=await(await api('/api/v1/ai/status')).json();
+    document.getElementById('ai-model-status').textContent=state.model_loaded
+      ? 'Modèle embarqué : '+state.model_path
+      : 'Chargez un modèle NexOS .nxm depuis le disque du Pi.';
+  }
+  else if(curTab==='apps'){await loadApps();}
+  else if(curTab==='users'){
+    const ru=await api('/api/v1/users');
+    if(ru.ok){const u=await ru.json();document.getElementById('usr-body').innerHTML=u.users.map(x=>`<tr><td>${esc(x.username)}</td><td>${esc(x.role)}</td><td>${x.failed_attempts}</td><td>${x.locked}</td><td><button class="btn-bad" onclick="delUser('${esc(x.username)}')">Delete</button></td></tr>`).join('');}
+    const ra=await api('/api/v1/audit');
+    if(ra.ok){const a=await ra.json();document.getElementById('audit-pre').textContent=a.events.join('\n');}
+  }else if(curTab==='logs'){document.getElementById('logs-pre').textContent=await(await api('/api/logs')).text();}
+}
+async function loadApps(){
+  const response=await api('/api/v1/apps');
+  const list=el('app-list');
+  list.replaceChildren();
+  show('app-install',response.ok);
+  if(!response.ok){
+    el('app-running').textContent=response.status===403?'Accès réservé à l’administrateur.':'Disque indisponible.';
+    show('app-stop',false);
+    return;
+  }
+  const state=await response.json();
+  el('app-running').textContent=state.active_pid?'Application en cours (PID '+state.active_pid+').':'';
+  show('app-stop',Boolean(state.active_pid));
+  for(const name of state.apps){
+    const button=document.createElement('button');
+    button.type='button';
+    button.textContent='Lancer '+name;
+    button.disabled=Boolean(state.active_pid);
+    button.addEventListener('click',()=>appAction('/run?name='+encodeURIComponent(name),undefined,'Application lancée.'));
+    list.append(button);
+  }
+  if(!state.apps.length)list.textContent='Aucun paquet installé.';
+}
+async function appAction(path,body,success){
+  try{
+    const response=await api('/api/v1/apps'+path,{method:'POST',body});
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||'Opération impossible.');
+    el('app-status').textContent=success;
+    await loadApps();
+  }catch(error){el('app-status').textContent=error.message;}
+}
+el('app-install').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const file=el('app-file').files[0];
+  if(!file)return;
+  if(!/^[a-z0-9_-]{1,8}\.nap$/i.test(file.name)||file.size>2048){
+    el('app-status').textContent='Choisis un paquet .NAP de 2 Kio maximum, avec un nom court.';
+    return;
+  }
+  const button=el('app-install-button');
+  button.disabled=true;
+  try{
+    await appAction('/install?name='+encodeURIComponent(file.name),file,'Paquet enregistré sur le disque.');
+  }finally{button.disabled=false;}
+});
+el('app-stop').addEventListener('click',()=>appAction('/stop',undefined,'Arrêt demandé.'));
+async function svcAct(op,n){await api('/api/v1/services/'+op+'?name='+encodeURIComponent(n),{method:'POST'});refreshAll();}
+async function loadVfs(){
+  const p=document.getElementById('vfs-path').value.trim()||'/';
+  const d=await(await api('/api/v1/storage?path='+encodeURIComponent(p))).json();
+  document.getElementById('vfs-stat').textContent='disk_mounted='+d.disk_mounted+' hits='+d.cache_hits+' misses='+d.cache_misses;
+  const sep=p==='/'?'':p;
+  document.getElementById('vfs-body').innerHTML=d.entries.map(e=>`<tr><td>${esc(e.name)}</td><td>${e.is_dir?'DIR':'FILE'}</td><td>${e.size}</td><td>${e.is_dir?`<button onclick="document.getElementById('vfs-path').value='${esc(sep+'/'+e.name)}';loadVfs()">Open</button>`:`<button onclick="readVfs('${esc(sep+'/'+e.name)}')">Read</button>`}</td></tr>`).join('');
+}
+async function readVfs(p){document.getElementById('wr-path').value=p;document.getElementById('vfs-content').value=await(await api('/api/v1/files?path='+encodeURIComponent(p))).text();}
+async function writeVfs(){const p=document.getElementById('wr-path').value.trim();await api('/api/v1/files?path='+encodeURIComponent(p),{method:'POST',body:document.getElementById('vfs-content').value});loadVfs();}
+async function aiLoad(){const p=document.getElementById('ai-mpath').value.trim();document.getElementById('ai-pre').textContent=await(await api('/api/v1/ai/load?path='+encodeURIComponent(p),{method:'POST'})).text();}
+async function aiUnload(){document.getElementById('ai-pre').textContent=await(await api('/api/v1/ai/unload',{method:'POST'})).text();}
+async function aiBench(){document.getElementById('ai-pre').textContent=await(await api('/api/v1/ai/bench',{method:'POST'})).text();}
+function clearChat(){
+  ++aiSession;
+  if(aiAbort){aiAbort.abort();aiAbort=null;}
+  aiTurns=[];
+  for(const id of ['ai-dialogue','ai-chat-status','ai-pre'])document.getElementById(id).textContent='';
+  document.getElementById('ai-prompt').value='';
+  document.getElementById('ai-send').disabled=false;
+}
+async function aiInfer(event){
+  event.preventDefault();
+  const input=document.getElementById('ai-prompt');
+  const prompt=input.value.trim().replace(/\s+/g,' ');
+  if(!prompt||aiAbort)return;
+  const bytes=new TextEncoder();
+  if(bytes.encode(prompt).length>400){
+    document.getElementById('ai-chat-status').textContent='Réduisez la longueur du message.';
+    return;
+  }
+  const session=aiSession;
+  const controller=new AbortController();
+  aiAbort=controller;
+  const button=document.getElementById('ai-send');
+  const status=document.getElementById('ai-chat-status');
+  const dialogue=document.getElementById('ai-dialogue');
+  const suffix='User: '+prompt+' Assistant:';
+  let context=suffix;
+  for(const turn of aiTurns.slice(-3).reverse()){
+    const prior=('User: '+turn.prompt+' Assistant: '+turn.answer+' ').replace(/\s+/g,' ');
+    if(bytes.encode(prior+context).length>400)break;
+    context=prior+context;
+  }
+  button.disabled=true;
+  status.textContent='Inférence en cours sur NexOS…';
+  try{
+    const response=await api('/api/v1/ai/infer?max_tokens=64&prompt='+encodeURIComponent(context),{method:'POST',signal:controller.signal});
+    const result=await response.json();
+    if(session!==aiSession)return;
+    if(!response.ok)throw new Error(result.error||'Inférence indisponible');
+    if(typeof result.output!=='string'||!result.output.trim())throw new Error('Le modèle a renvoyé une réponse vide.');
+    aiTurns.push({prompt,answer:result.output});
+    if(aiTurns.length>20)aiTurns.shift();
+    dialogue.replaceChildren();
+    for(const turn of aiTurns){
+      for(const [role,label,text] of [['user','Vous',turn.prompt],['assistant','NexOS AI',turn.answer]]){
+        const message=document.createElement('article');
+        const author=document.createElement('strong');
+        message.className='message '+role;
+        author.textContent=label;
+        message.append(author,document.createTextNode(text));
+        dialogue.append(message);
+      }
+    }
+    dialogue.scrollTop=dialogue.scrollHeight;
+    if(input.value.trim().replace(/\s+/g,' ')===prompt)input.value='';
+    status.textContent=(result.tokens_per_sec_x100/100).toFixed(2)+' jetons/s';
+  }catch(error){
+    if(session===aiSession)status.textContent=error.message;
+  }finally{
+    if(session===aiSession){aiAbort=null;button.disabled=false;}
+  }
+}
+async function createUser(){
+  const u=document.getElementById('u-name').value.trim(),p=document.getElementById('u-pass').value,r=document.getElementById('u-role').value;
+  await api('/api/v1/users?user='+encodeURIComponent(u)+'&pass='+encodeURIComponent(p)+'&role='+encodeURIComponent(r),{method:'POST'});refreshAll();
+}
+async function delUser(u){await api('/api/v1/users?user='+encodeURIComponent(u),{method:'DELETE'});refreshAll();}
+init();
+</script>
+</body>
+</html>

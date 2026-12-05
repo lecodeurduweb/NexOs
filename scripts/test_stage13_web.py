@@ -271,7 +271,7 @@ def main():
 
         code, html = http_req(f"{base}/")
         print(f"[6] GET / -> HTTP {code} ({len(html)} bytes HTML dashboard)")
-        assert code == 200 and "NexOS Headless Server Admin" in html and "First-Boot Administrator Provisioning" in html
+        assert code == 200 and "NexOS Control" in html and "Créer le compte administrateur" in html
 
         code, logs = http_req(f"{base}/api/logs", headers=bearer)
         assert code == 200 and "Restarted service 'health-svc'" in logs
