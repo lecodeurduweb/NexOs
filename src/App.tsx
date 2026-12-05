@@ -4,14 +4,10 @@ type User = {username:string;role:string;failed_attempts:number;locked:boolean};
 
 function api(path: string, init?: RequestInit) {
   const auth = sessionStorage.getItem('nexos_auth') || '';
-  return fetch(path, {
-    ...init,
-    headers: {
-      ...(init?.headers || {}),
-      ...(auth ? {Authorization: auth} : {}),
-      'Cache-Control': 'no-store',
-    },
-  });
+  const headers = new Headers(init?.headers);
+  if (auth && !headers.has('Authorization')) headers.set('Authorization', auth);
+  headers.set('Cache-Control', 'no-store');
+  return fetch(path, {...init, headers});
 }
 
 export default function App() {
@@ -39,6 +35,8 @@ export default function App() {
   const [memory, setMemory] = useState<any[]>([]);
   const [prompt, setPrompt] = useState('');
   const [answer, setAnswer] = useState('');
+  const [conversationId, setConversationId] = useState<number>();
+  const [aiPending, setAiPending] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -104,21 +102,54 @@ export default function App() {
   }
 
   async function serviceAction(action:string, name:string) {
-    await api(`/api/v1/services/${action}?name=${encodeURIComponent(name)}`, {method:'POST'});
-    await refresh();
+    try {
+      const response = await api(`/api/v1/services/${action}?name=${encodeURIComponent(name)}`, {method:'POST'});
+      if (!response.ok) {
+        setError((await response.json()).error || 'Service command failed');
+        return;
+      }
+      await refresh();
+    } catch {
+      setError('Cannot reach NexOS services');
+    }
   }
 
-  async function sendPrompt(e:FormEvent) {
+  async function sendPrompt(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    setAnswer('Analyzing live NexOS state...');
-    const r = await api('/api/v1/ai/chat', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({prompt})});
-    const data = await r.json();
-    setAnswer(r.ok ? `${data.agent}: ${data.observation}` : (data.error || 'AI diagnostic failed'));
+    const submitter = (e.nativeEvent as SubmitEvent).submitter;
+    const chat = submitter instanceof HTMLButtonElement && submitter.value === 'chat';
+    const endpoint = chat ? 'chat' : 'diagnose';
+    setAiPending(true);
+    setAnswer('');
+    try {
+      const response = await api(`/api/v1/ai/${endpoint}`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({prompt, conversation_id: chat ? conversationId : undefined}),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        setAnswer(data.detail || data.error || 'AI request failed');
+      } else if (chat) {
+        setConversationId(data.conversation_id);
+        setAnswer(data.output || 'The model returned no text.');
+      } else {
+        setAnswer(`${data.agent}: ${data.observation}`);
+      }
+    } catch {
+      setAnswer('Cannot reach NexOS AI Core');
+    } finally {
+      setAiPending(false);
+    }
   }
 
   async function createUser(e:FormEvent) {
     e.preventDefault();
-    const r = await api(`/api/v1/users?user=${encodeURIComponent(newUser)}&pass=${encodeURIComponent(newUserPassword)}&role=${encodeURIComponent(newUserRole)}`, {method:'POST'});
+    const r = await api('/api/v1/users', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({username: newUser, password: newUserPassword, role: newUserRole}),
+    });
     if (!r.ok) { setError((await r.json()).error || 'User creation failed'); return; }
     setNewUser(''); setNewUserPassword(''); setError('');
     await refresh();
@@ -131,7 +162,7 @@ export default function App() {
     await refresh();
   }
 
-  if (!setup) return <main className="loading">Connecting to NexOS...</main>;
+  if (!setup) return <main className="loading">{error || 'Connecting to NexOS...'}</main>;
 
   if (setup.needs_setup) return (
     <main className="auth-shell">
@@ -165,7 +196,7 @@ export default function App() {
       <aside>
         <div className="brand"><span className="mark">N</span><div><b>NexOS</b><small>ARM64 server</small></div></div>
         <nav>{tabs.map(t => <button className={tab===t?'active':''} onClick={()=>setTab(t)} key={t}>{t}</button>)}</nav>
-        <button className="signout" onClick={()=>{sessionStorage.removeItem('nexos_auth');setAuth('');}}>Sign out</button>
+        <button className="signout" onClick={()=>{sessionStorage.removeItem('nexos_auth');setAuth('');setConversationId(undefined);setPrompt('');setAnswer('');}}>Sign out</button>
       </aside>
       <section>
         <header><div><small>Board</small><b>{system?.board || 'NexOS'}</b></div><div className="live"><i /> Live telemetry</div></header>
@@ -195,7 +226,17 @@ export default function App() {
         </>}
         {tab==='ai' && <div className="ai-layout">
           <div><h2>AI agents</h2><pre>{agents ? JSON.stringify(agents,null,2):'Loading...'}</pre><h3>Engine</h3><pre>{aiStatus ? JSON.stringify(aiStatus,null,2):'Loading...'}</pre></div>
-          <div><h2>Diagnose</h2><form onSubmit={sendPrompt}><textarea value={prompt} onChange={e=>setPrompt(e.target.value)} placeholder="Diagnose network, memory, storage or process problems"/><button>Analyze</button></form><article className="answer">{answer || 'No diagnostic requested.'}</article><h3>Recent interventions</h3><pre>{JSON.stringify(history,null,2)}</pre><h3>Persistent AI memory</h3><pre>{JSON.stringify(memory,null,2)}</pre></div>
+          <div>
+            <h2>AI Core</h2>
+            <form onSubmit={sendPrompt}>
+              <textarea aria-label="Prompt" value={prompt} onChange={e=>setPrompt(e.target.value)} required />
+              <button value="diagnose" disabled={aiPending}>Diagnose</button>
+              <button value="chat" disabled={aiPending}>Chat with local model</button>
+            </form>
+            <article className="answer" aria-live="polite">{aiPending ? 'Waiting for AI Core…' : answer}</article>
+            <h3>Recent interventions</h3><pre>{JSON.stringify(history,null,2)}</pre>
+            <h3>Persistent AI memory</h3><pre>{JSON.stringify(memory,null,2)}</pre>
+          </div>
         </div>}
         {tab==='logs' && <pre className="logs">{logs || 'No kernel log entries.'}</pre>}
       </section>
