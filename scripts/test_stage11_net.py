@@ -156,6 +156,8 @@ def main():
             tap_result = sudo_tap
         else:
             detail = (tap_result.stderr or tap_result.stdout or sudo_tap.stderr or sudo_tap.stdout).strip()
+            if os.environ.get("NEXOS_REQUIRE_TAP") == "1":
+                raise SystemExit(f"TAP/PCAP verification required but TAP could not be created: {detail}")
             print(
                 "[SKIP] Stage 11 TAP verification is blocked: the environment "
                 "does not permit creating a TAP interface (even with sudo -n)."

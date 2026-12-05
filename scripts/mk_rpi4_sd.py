@@ -2,7 +2,7 @@
 """Create a bootable MBR + FAT32 Raspberry Pi 4 SD card image (`nexos-rpi4-sd.img`).
 
 Generates a standard-compliant FAT32 volume (>= 65,525 data clusters) inside
-a 512 MiB MBR disk image (Partition 1 active, type 0x0C, 1 MiB aligned at LBA 2048).
+an MBR disk image (Partition 1 active, type 0x0C, 1 MiB aligned at LBA 2048).
 
 Optionally embeds the NexOS Control web bundle (flat files, 8.3 names) from a
 directory (e.g. build/control) so the Web Admin can serve it at /control/.
@@ -168,6 +168,7 @@ def build_rpi4_sd_image(
     out_path: str,
     control_dir: str | None = None,
     firmware_dir: Path | None = None,
+    image_mib: int = 512,
 ) -> None:
     with open(kernel8_path, "rb") as f:
         kernel8_bytes = f.read()
@@ -176,13 +177,15 @@ def build_rpi4_sd_image(
 
     cmdline_bytes = b"console=serial0,115200 nexos.headless=1 root=/dev/mmcblk0p1\n"
 
-    total_sectors = 1048576  # 512 MiB SD card image (>= 65525 FAT32 clusters)
+    total_sectors = image_mib * 2048
+    if not 2048 < total_sectors < (1 << 32):
+        raise ValueError("SD image size is outside MBR sector limits")
     part_start = 2048
     part_sectors = total_sectors - part_start
     control_files = collect_control_files(control_dir)
     control_bytes = sum(len(p) for _, p in control_files)
     if len(kernel8_bytes) + control_bytes + 1024 * 1024 > part_sectors * 512:
-        raise ValueError("kernel8.img + control bundle exceed 512 MiB boot partition size")
+        raise ValueError("kernel8.img + control bundle exceed the selected boot partition size")
 
     firmware_files = ("start4.elf", "fixup4.dat", "bcm2711-rpi-4-b.dtb", "overlays/disable-bt.dtbo")
     if firmware_dir is not None:
@@ -193,8 +196,6 @@ def build_rpi4_sd_image(
         if not shutil.which("mcopy") or not shutil.which("mmd"):
             raise ValueError("Install mtools to include Raspberry Pi firmware")
 
-    disk = bytearray(total_sectors * 512)
-
     mbr = bytearray(512)
     off = 446
     mbr[off] = 0x80
@@ -202,7 +203,6 @@ def build_rpi4_sd_image(
     struct.pack_into("<I", mbr, off + 8, part_start)
     struct.pack_into("<I", mbr, off + 12, part_sectors)
     mbr[510:512] = b"\x55\xAA"
-    disk[0:512] = mbr
 
     files = [
         (b"KERNEL8 IMG", kernel8_bytes),
@@ -213,13 +213,16 @@ def build_rpi4_sd_image(
     ]
     files.extend(control_files)
     fat = make_fat32_boot_partition(part_sectors, files)
-    disk[part_start * 512 : part_start * 512 + len(fat)] = fat
 
     output = Path(out_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         image = Path(temp) / "sd.img"
-        image.write_bytes(disk)
+        with image.open("wb") as stream:
+            stream.write(mbr)
+            stream.seek(part_start * 512)
+            stream.write(fat)
+        del fat
         if firmware_dir is not None:
             volume = f"{image}@@{part_start * 512}"
             subprocess.run(["mmd", "-i", volume, "::/overlays"], check=True)
@@ -230,7 +233,7 @@ def build_rpi4_sd_image(
                 )
         os.replace(image, output)
     print(
-        f"Created RPi4 MBR+FAT32 SD image at {out_path} ({len(disk) // (1024 * 1024)} MiB, "
+        f"Created RPi4 MBR+FAT32 SD image at {out_path} ({image_mib} MiB, "
         f"kernel8.img={len(kernel8_bytes)} B, control_files={len(control_files)}/{control_bytes} B)"
     )
 
@@ -242,5 +245,8 @@ if __name__ == "__main__":
     parser.add_argument("output", nargs="?", default="build/rpi4/nexos-rpi4-sd.img")
     parser.add_argument("control", nargs="?", help="Directory containing the NexOS Control bundle")
     parser.add_argument("--firmware-dir", type=Path, help="Local Raspberry Pi firmware boot directory")
+    parser.add_argument("--size-mib", type=int, default=512, help="Image size in MiB (default 512)")
     args = parser.parse_args()
-    build_rpi4_sd_image(args.kernel, args.config, args.output, args.control, args.firmware_dir)
+    build_rpi4_sd_image(
+        args.kernel, args.config, args.output, args.control, args.firmware_dir, args.size_mib,
+    )

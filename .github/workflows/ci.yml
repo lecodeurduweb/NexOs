@@ -101,6 +101,8 @@ jobs:
             echo "W^X PASS: 0 RWE segments in init.elf, nexos-qemu.elf, nexos-rpi4.elf"
           } 2>&1 | tee logs/security-wx.log
       - name: QEMU virt end-to-end tests
+        env:
+          NEXOS_REQUIRE_TAP: "1"
         run: |
           mkdir -p logs
           set -o pipefail

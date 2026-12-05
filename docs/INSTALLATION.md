@@ -36,3 +36,16 @@ Pour un essai matériel après ces contrôles, choisir **Utiliser une image pers
 Brancher Ethernet sur un réseau de test et connecter un adaptateur UART **3,3 V** en 115200 8N1 avec masse commune et TX/RX croisés. Mettre le Pi sous tension, capturer le journal série et relever l’adresse réseau et le jeton de configuration. Ouvrir `https://<adresse-ip>/control/` et comparer l’empreinte SHA-256 du certificat à celle affichée sur l’UART. Le certificat auto-signé est renouvelé au redémarrage. Le tableau de bord embarqué est aussi disponible à la racine. Après création du compte, vérifier la persistance par redémarrage. Suivre la matrice de l’[essai matériel](HARDWARE_TEST.md) pour valider EEPROM, mémoire, UART, stockage et Ethernet. Le démarrage physique reste à confirmer.
 
 Un modèle NXM compatible peut être copié à la racine de la partition FAT32 sous le nom `MODEL.NXM`. Vérifier le fichier avec `python3 scripts/convert_to_nxm.py --verify /chemin/vers/MODEL.NXM` avant la copie. Confirmer le chargement à la console avec `ai status`, puis vérifier une inférence avec le modèle choisi. Voir le [guide AI Core](AI_CORE_USAGE.md).
+
+
+### Carte destinée à Qwen2.5-0.5B-Instruct
+
+Le fichier NXM Q8_0 validé mesure 557 883 516 octets. Générer une image de 640 Mio pour disposer de l’espace nécessaire, puis copier le modèle vérifié sur l’image avant de la flasher. La procédure utilise `mtools` et laisse le modèle sous le nom attendu par l’auto-chargement.
+
+```bash
+NEXOS_RPI4_SIZE_MIB=640 NEXOS_RPI4_FIRMWARE_DIR=/chemin/vers/firmware/boot ./build.sh sd
+python3 scripts/convert_to_nxm.py --verify /chemin/vers/MODEL.NXM
+mcopy -i build/rpi4/nexos-rpi4-sd.img@@1048576 /chemin/vers/MODEL.NXM ::/MODEL.NXM
+python3 scripts/verify_rpi4_sd.py build/rpi4/nexos-rpi4-sd.img build/rpi4/kernel8.img
+sha256sum build/rpi4/nexos-rpi4-sd.img
+```

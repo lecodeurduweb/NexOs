@@ -35,6 +35,8 @@ jobs:
           targets: aarch64-unknown-none
 
       - name: Run ARM64 builds and QEMU suite
+        env:
+          NEXOS_REQUIRE_TAP: "1"
         run: |
           mkdir -p logs
           set -o pipefail
