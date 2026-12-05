@@ -190,13 +190,16 @@ pub fn map_block_2m(l0_paddr: u64, va: u64, pa: u64, attr: MemAttr) -> Result<()
 }
 
 /// Identity-map an arbitrary physical range `[start, start + size)` using 2 MiB
-/// blocks where aligned and 4 KiB pages for edges.
+/// blocks for aligned normal memory. Device ranges can overlap, so use 4 KiB pages.
 pub fn identity_map_range(l0_paddr: u64, start: u64, size: u64, attr: MemAttr) -> Result<(), &'static str> {
     let mut cur = start & !(PAGE_SIZE as u64 - 1);
     let end = (start.saturating_add(size) + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1);
 
     while cur < end {
-        if (cur & (BLOCK_2M - 1)) == 0 && (end - cur) >= BLOCK_2M {
+        if !matches!(attr, MemAttr::DeviceMmio)
+            && (cur & (BLOCK_2M - 1)) == 0
+            && (end - cur) >= BLOCK_2M
+        {
             map_block_2m(l0_paddr, cur, cur, attr)?;
             cur += BLOCK_2M;
         } else {
@@ -695,7 +698,6 @@ pub fn init_and_enable(
     #[cfg(feature = "board-rpi4")]
     {
         identity_map_range(l0_paddr, 0xFE00_0000, 0x0188_0000, MemAttr::DeviceMmio)?;
-        identity_map_range(l0_paddr, 0xFE10_0000, 0x1000, MemAttr::DeviceMmio)?;
         PM_WDOG_MAPPED.store(true, Ordering::Release);
     }
 

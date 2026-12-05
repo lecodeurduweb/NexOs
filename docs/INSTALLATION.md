@@ -32,6 +32,21 @@ Paramètres par défaut de `./run.sh` :
    ```
 4. Optionnel : copier un modèle `.nxm` v1 à la racine FAT32 sous le nom `MODEL.NXM` (chargement automatique au démarrage lorsque `/disk` est monté).
 
+Pour assembler l’image en une seule commande avec un répertoire local de
+firmware et un modèle compatible, installer `mtools` sur la machine de
+compilation, puis lancer :
+
+```bash
+NEXOS_RPI4_FIRMWARE_DIR=/chemin/firmware/boot \
+NEXOS_RPI4_MODEL=/chemin/assistant.nxm ./build.sh sd
+```
+
+Le répertoire doit contenir `start4.elf`, `fixup4.dat`,
+`bcm2711-rpi-4-b.dtb` et `overlays/disable-bt.dtbo`. L’image FAT32 de 64 Mio
+intègre les fichiers fournis et vérifie le CRC-32 du modèle. La vérification
+du format ne garantit ni la qualité du dialogue ni que le modèle entre
+dans le budget mémoire du moteur embarqué.
+
 ## 3. Intégrer une application EL0 ou mettre à jour le système
 
 NexOS Control peut aider à préparer et expliquer les changements. L’application

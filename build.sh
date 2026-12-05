@@ -72,7 +72,15 @@ build_rpi4() {
 build_sd() {
     build_rpi4
     echo "==> Building Raspberry Pi 4 MBR + FAT32 SD Card Image..."
-    python3 scripts/mk_rpi4_sd.py build/rpi4/kernel8.img arch/arm64/boards/rpi4/config.txt build/rpi4/nexos-rpi4-sd.img
+    local -a image_args=()
+    if [[ -n "${NEXOS_RPI4_FIRMWARE_DIR:-}" ]]; then
+        image_args+=(--firmware-dir "$NEXOS_RPI4_FIRMWARE_DIR")
+    fi
+    if [[ -n "${NEXOS_RPI4_MODEL:-}" ]]; then
+        image_args+=(--model "$NEXOS_RPI4_MODEL")
+    fi
+    python3 scripts/mk_rpi4_sd.py build/rpi4/kernel8.img build/rpi4/config.txt \
+        build/rpi4/nexos-rpi4-sd.img "${image_args[@]}"
     ls -lh build/rpi4/nexos-rpi4-sd.img
 }
 

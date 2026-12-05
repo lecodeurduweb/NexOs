@@ -46,6 +46,16 @@ with open("build/rpi4/nexos-rpi4-sd.img", "rb") as f:
     rsvd = struct.unpack_from("<H", bpb, 14)[0]
     nfats = bpb[16]
     fatsz = struct.unpack_from("<I", bpb, 36)[0]
+    total = struct.unpack_from("<I", bpb, 32)[0]
+    clusters = (total - rsvd - nfats * fatsz) // bpb[13]
+    assert clusters >= 65525, "Boot partition must have enough clusters for FAT32"
+    assert struct.unpack_from("<I", bpb, 28)[0] == part_lba
+    f.seek((part_lba + 1) * 512)
+    fsinfo = f.read(512)
+    assert struct.unpack_from("<I", fsinfo, 0)[0] == 0x41615252
+    assert struct.unpack_from("<I", fsinfo, 484)[0] == 0x61417272
+    f.seek((part_lba + 6) * 512)
+    assert f.read(512) == bpb
     root_off = (part_lba + rsvd + nfats * fatsz) * 512
     f.seek(root_off)
     root = f.read(512)
