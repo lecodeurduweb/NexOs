@@ -151,61 +151,20 @@ fn parse_content_length(hdr_str: &str) -> Result<usize, ()> {
     Ok(0)
 }
 
-/// Map a NexOS Control URL asset ("index.html", "app.js") to its FAT32 8.3
-/// name on the boot partition ("/disk/INDEX.HTM", "/disk/APP.JS").
-fn control_vfs_path(rel: &str) -> String {
-    let (base, ext) = rel.split_once('.').unwrap_or((rel, ""));
-    let base8: String = base.chars().take(8).map(|c| c.to_ascii_uppercase()).collect();
-    let mut name = String::with_capacity(16);
-    name.push_str(&base8);
-    if !ext.is_empty() {
-        name.push('.');
-        let ext3: String = ext.chars().take(3).map(|c| c.to_ascii_uppercase()).collect();
-        name.push_str(&ext3);
-    }
-    format!("/disk/{}", name)
-}
-
-fn mime_for(path: &str) -> &'static str {
-    if path.ends_with(".HTM") || path.ends_with(".HTML") {
-        "text/html; charset=utf-8"
-    } else if path.ends_with(".JS") {
-        "text/javascript; charset=utf-8"
-    } else if path.ends_with(".CSS") {
-        "text/css; charset=utf-8"
-    } else if path.ends_with(".SVG") {
-        "image/svg+xml"
-    } else if path.ends_with(".PNG") {
-        "image/png"
-    } else if path.ends_with(".ICO") {
-        "image/x-icon"
-    } else if path.ends_with(".JSON") {
-        "application/json"
-    } else {
-        "application/octet-stream"
-    }
-}
-
-/// Serve a NexOS Control static asset from the VFS boot partition.
-/// The bundle is only a shell: every data call still goes through the
-/// authenticated /api/v1/* endpoints, so no kernel data leaks unauthenticated.
+/// Serve only the frontend files packaged for public access.
 fn serve_control_asset(rel: &str) -> Vec<u8> {
-    if rel.is_empty() || rel.contains("..") || rel.contains('/') || rel.contains('\\') {
-        return http_response(
-            "400 Bad Request",
+    let (path, mime) = match rel {
+        "index.js" => ("/disk/INDEX.JS", "text/javascript; charset=utf-8"),
+        "control.css" => ("/disk/CONTROL.CSS", "text/css; charset=utf-8"),
+        _ => return http_response(
+            "404 Not Found",
             "application/json",
             None,
-            b"{\"error\":\"bad_path\"}\n",
-        );
-    }
-    let vfs_path = control_vfs_path(rel);
-    match vfs::read_file(&vfs_path) {
-        Ok(data) => http_response(
-            "200 OK",
-            mime_for(&vfs_path),
-            Some("Cache-Control: no-store\r\n"),
-            &data,
+            b"{\"error\":\"not_found\"}\n",
         ),
+    };
+    match vfs::read_file(path) {
+        Ok(data) => http_response("200 OK", mime, Some("Cache-Control: no-store\r\n"), &data),
         Err(_) => http_response(
             "404 Not Found",
             "application/json",
