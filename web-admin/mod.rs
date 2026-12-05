@@ -485,7 +485,7 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
         }
         ("GET", "/api/v1/setup/status") => {
             let body = format!(
-                "{{\"needs_setup\":{},\"csprng_seeded\":{},\"csprng_source\":\"{}}}\n",
+                "{{\"needs_setup\":{},\"csprng_seeded\":{},\"csprng_source\":\"{}\"}}\n",
                 security::needs_setup(),
                 security::csprng::is_seeded(),
                 security::csprng::source_name()

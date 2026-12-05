@@ -145,6 +145,9 @@ def main():
         assert code == 200
         st = json.loads(body)
         assert st["needs_setup"] is True and st["csprng_seeded"] is True
+        assert st["csprng_source"] == "virtio-rng"
+        assert http_req(f"{base}/control/")[0] == 200
+        assert http_req(f"{base}/control/README.TXT")[0] == 404
         print(f"[0] First-boot setup required OK (csprng={st['csprng_source']}, token={setup_token[:6]}...)")
 
         for old_u, old_p in [("admin", "nexos-admin-2026"), ("viewer", "nexos-view-2026")]:
