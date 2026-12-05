@@ -67,3 +67,20 @@ sources du noyau ou des pilotes, puis suivre le même cycle de compilation et
 de vérification. La cible `sd` recompile le noyau avant de produire
 `build/rpi4/nexos-rpi4-sd.img`. Conserver l’image actuelle pour revenir en arrière,
 puis déployer l’image approuvée selon la procédure Raspberry Pi ci-dessus.
+
+## 4. Entretien du premier démarrage
+
+Sur PC, tablette ou téléphone, ouvrir dans le navigateur l’adresse du Pi qui
+exécute NexOS. Après avoir créé le compte administrateur avec le jeton affiché
+sur l’UART, ouvrir la session. Le moteur IA du Pi génère sept questions en
+français sur le serveur, ses utilisateurs, les applications, les sauvegardes
+et les préférences d’administration. La réponse précédente sert de contexte
+à la question suivante. L’entretien requiert un modèle `.nxm` compatible
+capable de générer des questions pertinentes en français.
+
+Si le modèle est indisponible, utiliser **Plus tard**, charger le modèle
+dans **Assistant IA**, puis sélectionner **Reprendre la première configuration**.
+Le récapitulatif est temporaire dans le navigateur. Terminer l’entretien écrit
+sur le disque du Pi un marqueur de fin, valable pour tous les navigateurs.
+Les réponses ne sont pas conservées sur le disque et ne modifient aucun
+paramètre automatiquement.

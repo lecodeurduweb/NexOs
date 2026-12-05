@@ -22,6 +22,17 @@ use crate::security::{
 };
 use crate::services::{self, RestartPolicy};
 
+const ONBOARDING_MARKER: &str = "/disk/NXSETUP.OK";
+const ONBOARDING_TOPICS: [&str; 7] = [
+    "le nom du serveur",
+    "l'usage principal du serveur",
+    "les appareils et personnes qui accéderont au serveur",
+    "les applications souhaitées",
+    "les données à conserver et la fréquence des sauvegardes",
+    "les tâches que l'assistant doit aider à accomplir",
+    "les modifications qui doivent être confirmées avant application",
+];
+
 pub fn start() {
     if let Err(e) = services::register_daemon(
         "web-admin",
@@ -941,6 +952,63 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
             body.push_str("]}\n");
             http_response("200 OK", "application/json", None, body.as_bytes())
         }
+        (verb, "/api/v1/onboarding" | "/api/v1/onboarding/question") => {
+            if security::authorize(&session, PERM_AI_ADMIN, "web_onboarding").is_err() {
+                return http_response("403 Forbidden", "application/json", None,
+                    b"{\"error\":\"permission_denied\"}\n");
+            }
+            match (verb, path) {
+                ("GET", "/api/v1/onboarding") => {
+                    let complete = matches!(vfs::read_file(ONBOARDING_MARKER), Ok(bytes) if bytes == b"1\n");
+                    let body = format!("{{\"complete\":{},\"steps\":{},\"model_loaded\":{}}}\n",
+                        complete, ONBOARDING_TOPICS.len(), crate::ai_core::status().model_loaded);
+                    http_response("200 OK", "application/json", None, body.as_bytes())
+                }
+                ("POST", "/api/v1/onboarding/question") => {
+                    let step = query_param(body_str, "step").and_then(|value| value.parse::<usize>().ok());
+                    let Some(topic) = step.and_then(|index| ONBOARDING_TOPICS.get(index)) else {
+                        return http_response("400 Bad Request", "application/json", None,
+                            b"{\"error\":\"invalid_step\"}\n");
+                    };
+                    let previous = query_param(body_str, "previous").unwrap_or_default();
+                    if previous.len() > 320 {
+                        return http_response("400 Bad Request", "application/json", None,
+                            b"{\"error\":\"answer_too_long\"}\n");
+                    }
+                    let prompt = format!(
+                        "Entretien de configuration de NexOS. Pose exactement une question courte en francais sur {}. Ne demande aucun secret. La reponse precedente, donnee comme contexte, est : {:?}. Assistant :",
+                        topic, previous
+                    );
+                    match crate::ai_core::infer(&prompt, 48, 25, 4) {
+                        Ok(result) => {
+                            let output = result.output.trim();
+                            let Some(end) = output.find('?') else {
+                                return http_response("422 Unprocessable Content", "application/json", None,
+                                    b"{\"error\":\"invalid_model_question\"}\n");
+                            };
+                            let question = output[..=end].lines().last().unwrap_or("").trim();
+                            if question.chars().filter(|ch| ch.is_alphabetic()).count() < 5 {
+                                return http_response("422 Unprocessable Content", "application/json", None,
+                                    b"{\"error\":\"invalid_model_question\"}\n");
+                            }
+                            let body = format!("{{\"question\":\"{}\"}}\n", json_escape(question));
+                            http_response("200 OK", "application/json", None, body.as_bytes())
+                        }
+                        Err(_) => http_response("409 Conflict", "application/json", None,
+                            b"{\"error\":\"model_unavailable\"}\n"),
+                    }
+                }
+                ("POST", "/api/v1/onboarding") => {
+                    if vfs::write_file(ONBOARDING_MARKER, b"1\n").and_then(|_| vfs::sync()).is_err() {
+                        return http_response("503 Service Unavailable", "application/json", None,
+                            b"{\"error\":\"storage_unavailable\"}\n");
+                    }
+                    http_response("200 OK", "application/json", None, b"{\"complete\":true}\n")
+                }
+                _ => http_response("405 Method Not Allowed", "application/json", None,
+                    b"{\"error\":\"method_not_allowed\"}\n"),
+            }
+        }
         ("GET", "/api/v1/ai") | ("GET", "/api/v1/ai/status") => {
             let st = crate::ai_core::status();
             let body = format!(
@@ -1251,6 +1319,11 @@ pre{background:#090d12;border:1px solid var(--bd);border-radius:6px;padding:10px
 #ai-dialogue{white-space:pre-wrap;overflow-wrap:anywhere;max-height:350px}
 #ai-chat .row{margin-top:12px}
 #nav-search{max-width:320px;margin-bottom:10px}
+#boot-interview{max-width:680px;margin:36px auto}
+#boot-interview textarea{width:100%;margin:12px 0}
+#boot-question{overflow-wrap:anywhere}
+#boot-review{white-space:pre-wrap;overflow-wrap:anywhere}
+@media(max-width:600px){.wrap{padding:12px}.card{padding:12px}#dash-view .card{overflow-x:auto}}
 </style>
 </head>
 <body>
@@ -1282,6 +1355,23 @@ pre{background:#090d12;border:1px solid var(--bd);border-radius:6px;padding:10px
     <div id="lg-msg" class="sub" style="margin-top:8px"></div>
   </div>
 
+  <section id="boot-interview" class="card hide" aria-labelledby="boot-title">
+    <h2 id="boot-title">Première configuration avec NexOS AI</h2>
+    <p id="boot-progress" class="mut"></p>
+    <p id="boot-info" class="mut">Le modèle du Pi pose les questions. Ne saisis ni mot de passe ni clé.</p>
+    <h3 id="boot-question" tabindex="-1"></h3>
+    <pre id="boot-review" class="hide"></pre>
+    <form id="boot-answer-form" class="hide">
+      <textarea id="boot-answer" rows="3" maxlength="160" required aria-label="Ta réponse"></textarea>
+      <button id="boot-next" type="submit" class="btn-acc">Répondre</button>
+    </form>
+    <p id="boot-status" class="mut" role="status"></p>
+    <div class="row">
+      <button id="boot-retry" type="button" class="hide">Réessayer</button>
+      <button id="boot-finish" type="button" class="btn-acc hide">Terminer l’entretien</button>
+      <button id="boot-later" type="button">Plus tard</button>
+    </div>
+  </section>
   <div id="dash-view" class="hide">
     <div class="grid" id="kpis"></div>
     <form role="search" id="nav-form">
@@ -1317,6 +1407,7 @@ pre{background:#090d12;border:1px solid var(--bd);border-radius:6px;padding:10px
         <button onclick="aiUnload()">Unload</button>
         <button onclick="aiBench()">Benchmark NEON Q8_0</button>
       </div>
+      <button id="boot-start" type="button" class="hide">Reprendre la première configuration</button>
       <p class="mut" id="ai-model-status" role="status"></p>
       <pre id="ai-dialogue" role="log" aria-label="Conversation avec le modèle embarqué"></pre>
       <form id="ai-chat">
@@ -1344,6 +1435,9 @@ pre{background:#090d12;border:1px solid var(--bd);border-radius:6px;padding:10px
 <script>
 const S=sessionStorage;let curTab='svc';
 let aiTurns=[], aiSession=0, aiAbort=null;
+let interview=null, dashboardTimer=null, bootPending=false;
+const el=id=>document.getElementById(id);
+const show=(id,visible)=>el(id).classList.toggle('hide',!visible);
 const navSearch=document.getElementById('nav-search');
 const navTabs=[...document.querySelectorAll('.tab[data-section]')];
 const sectionTerms={svc:'services',tasks:'processus tâches',vfs:'stockage disque fichiers',net:'réseau ip',ai:'assistant chat modèle',users:'utilisateurs sécurité',logs:'journaux console'};
@@ -1365,7 +1459,7 @@ async function api(u,opt={}){opt.headers=Object.assign({},hdr(),opt.headers||{})
 async function init(){
   const r=await fetch('/api/v1/setup/status');const st=await r.json();
   if(st.needs_setup){document.getElementById('setup-view').classList.remove('hide');return;}
-  if(S.getItem('nx_tok')){showDash();}else{document.getElementById('login-view').classList.remove('hide');}
+  if(S.getItem('nx_tok')){await resumeSession();}else{document.getElementById('login-view').classList.remove('hide');}
 }
 async function submitSetup(){
   const body=JSON.stringify({token:document.getElementById('st-tok').value.trim(),username:document.getElementById('st-user').value.trim(),password:document.getElementById('st-pass').value});
@@ -1378,15 +1472,141 @@ async function submitLogin(){
   const u=document.getElementById('lg-user').value.trim(),p=document.getElementById('lg-pass').value;
   const r=await fetch('/api/login',{method:'POST',headers:{'Authorization':'Basic '+btoa(u+':'+p)}});
   const m=document.getElementById('lg-msg');
-  if(r.ok){const j=await r.json();S.setItem('nx_tok',j.token);S.setItem('nx_usr',j.username+' ('+j.role+')');showDash();}
+  if(r.ok){const j=await r.json();S.setItem('nx_tok',j.token);S.setItem('nx_usr',j.username+' ('+j.role+')');await resumeSession();}
   else{m.textContent='Authentication failed ('+r.status+')';}
 }
-function logout(){clearChat();S.removeItem('nx_tok');S.removeItem('nx_usr');document.getElementById('dash-view').classList.add('hide');document.getElementById('hdr-ctrls').classList.add('hide');document.getElementById('login-view').classList.remove('hide');}
+function stopInterview(){
+  interview=null;
+  show('boot-interview',false);
+  el('boot-answer').value='';
+  el('boot-question').textContent='';
+  el('boot-review').textContent='';
+}
+function logout(){
+  clearChat();
+  stopInterview();
+  bootPending=false;
+  clearInterval(dashboardTimer);
+  S.removeItem('nx_tok');
+  S.removeItem('nx_usr');
+  show('dash-view',false);
+  show('hdr-ctrls',false);
+  show('login-view',true);
+}
+async function resumeSession(){
+  const token=S.getItem('nx_tok');
+  try{
+    const response=await api('/api/v1/onboarding');
+    if(token!==S.getItem('nx_tok'))return;
+    if(response.status===403){showDash();return;}
+    if(!response.ok)throw new Error('État de configuration indisponible.');
+    const state=await response.json();
+    bootPending=!state.complete;
+    if(state.complete){showDash();return;}
+    clearInterval(dashboardTimer);
+    show('dash-view',false);
+    show('setup-view',false);
+    show('login-view',false);
+    show('hdr-ctrls',true);
+    el('hdr-user').textContent=S.getItem('nx_usr')||'authenticated';
+    show('boot-interview',true);
+    show('boot-answer-form',false);
+    show('boot-review',false);
+    show('boot-finish',false);
+    el('boot-progress').textContent='';
+    interview={steps:state.steps, turns:[], question:'', busy:false};
+    if(state.model_loaded){await loadQuestion();}
+    else{
+      el('boot-status').textContent='Charge un modèle .nxm dans la rubrique Assistant IA, puis relance l’entretien.';
+      show('boot-retry',true);
+    }
+  }catch(error){
+    if(token===S.getItem('nx_tok')){showDash();el('hdr-sub').textContent=error.message;}
+  }
+}
+async function loadQuestion(){
+  const current=interview;
+  if(!current||current.busy)return;
+  current.busy=true;
+  const step=current.turns.length;
+  const previous=current.turns[step-1]?.answer||'';
+  current.question='';
+  show('boot-retry',false);
+  show('boot-answer-form',false);
+  el('boot-progress').textContent='Question '+(step+1)+' sur '+current.steps;
+  el('boot-question').textContent='';
+  el('boot-status').textContent='NexOS AI prépare la question…';
+  try{
+    const response=await api('/api/v1/onboarding/question',{
+      method:'POST', body:new URLSearchParams({step:String(step),previous}),
+    });
+    const data=await response.json();
+    if(current!==interview)return;
+    if(!response.ok)throw new Error(data.error==='model_unavailable'
+      ? 'Le modèle .nxm est indisponible. Charge-le dans Assistant IA.'
+      : 'Le modèle n’a pas produit de question utilisable. Réessaie.');
+    current.question=data.question;
+    el('boot-question').textContent=current.question;
+    el('boot-status').textContent='';
+    show('boot-answer-form',true);
+    el('boot-question').focus();
+  }catch(error){
+    if(current===interview){el('boot-status').textContent=error.message;show('boot-retry',true);}
+  }finally{current.busy=false;}
+}
+el('boot-answer-form').addEventListener('submit',event=>{
+  event.preventDefault();
+  if(!interview||interview.busy||!interview.question)return;
+  const answer=el('boot-answer').value.trim().replace(/\s+/g,' ');
+  if(!answer)return;
+  if(new TextEncoder().encode(answer).length>320){
+    el('boot-status').textContent='Réduis la longueur de ta réponse.';
+    return;
+  }
+  interview.turns.push({question:interview.question,answer});
+  el('boot-answer').value='';
+  if(interview.turns.length<interview.steps){loadQuestion();return;}
+  show('boot-answer-form',false);
+  show('boot-review',true);
+  show('boot-finish',true);
+  el('boot-question').textContent='Récapitulatif';
+  el('boot-progress').textContent=interview.steps+' questions terminées';
+  el('boot-review').textContent=interview.turns.map(turn=>turn.question+'\n'+turn.answer).join('\n\n');
+  el('boot-status').textContent='Seule la fin de l’entretien est enregistrée sur le Pi.';
+  el('boot-question').focus();
+});
+el('boot-start').addEventListener('click',resumeSession);
+el('boot-retry').addEventListener('click',loadQuestion);
+el('boot-later').addEventListener('click',showDash);
+el('boot-finish').addEventListener('click',async()=>{
+  const current=interview;
+  if(!current||current.busy||current.turns.length!==current.steps)return;
+  current.busy=true;
+  el('boot-finish').disabled=true;
+  try{
+    const response=await api('/api/v1/onboarding',{method:'POST'});
+    if(current!==interview)return;
+    if(!response.ok)throw new Error('Impossible d’enregistrer la fin de l’entretien sur le disque.');
+    bootPending=false;
+    showDash();
+  }catch(error){
+    if(current===interview)el('boot-status').textContent=error.message;
+  }finally{
+    current.busy=false;
+    el('boot-finish').disabled=false;
+  }
+});
 function showDash(){
-  document.getElementById('setup-view').classList.add('hide');document.getElementById('login-view').classList.add('hide');
-  document.getElementById('dash-view').classList.remove('hide');document.getElementById('hdr-ctrls').classList.remove('hide');
-  document.getElementById('hdr-user').textContent=S.getItem('nx_usr')||'authenticated';
-  refreshAll();setInterval(()=>{if(S.getItem('nx_tok'))refreshAll();},5000);
+  stopInterview();
+  show('setup-view',false);
+  show('login-view',false);
+  show('dash-view',true);
+  show('boot-start',bootPending);
+  show('hdr-ctrls',true);
+  el('hdr-user').textContent=S.getItem('nx_usr')||'authenticated';
+  refreshAll();
+  clearInterval(dashboardTimer);
+  dashboardTimer=setInterval(()=>{if(S.getItem('nx_tok'))refreshAll();},5000);
 }
 function showTab(t,btn){
   curTab=t;document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));btn.classList.add('active');
