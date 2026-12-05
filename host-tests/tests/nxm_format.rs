@@ -4,35 +4,28 @@
 use nexos_host_tests::nxm_format::*;
 use nexos_host_tests::sha256::crc32;
 
-/// Build a NXM v2 chat header matching the real parser layout (80 bytes):
-/// 0..4 magic, 4..8 version, 8..12 vocab, 12..16 dim, 16..20 n_layers,
-/// 20..24 n_heads, 24..28 n_kv_heads, 28..32 max_seq, 32..36 quant,
-/// 36..40 rope_theta, 40..44 flags, 44..48 payload_crc32, 48..56 payload_len,
-/// 56..60 reserved, 60..64 reserved, 64..68 BOS, 68..72 EOS, 72..76 RMS
-/// epsilon, 76..80 reserved.
+/// Build an NXM v2 header matching the converter and kernel parser layout.
 fn build_nxm_v2(payload: &[u8], flags: u32, payload_crc32: u32, payload_len: u64) -> Vec<u8> {
     let mut h = Vec::with_capacity(NXM_CHAT_HEADER_SIZE + payload.len());
-    h.extend_from_slice(&NXM_MAGIC);                                    // 0..4
-    h.extend_from_slice(&NXM_VERSION_CHAT.to_le_bytes());               // 4..8
-    h.extend_from_slice(&32u32.to_le_bytes());                          // 8..12 vocab
-    h.extend_from_slice(&64u32.to_le_bytes());                          // 12..16 dim
-    h.extend_from_slice(&128u32.to_le_bytes());                         // 16..20 n_layers
-    h.extend_from_slice(&2u32.to_le_bytes());                           // 20..24 n_heads
-    h.extend_from_slice(&4u32.to_le_bytes());                           // 24..28 n_kv_heads
-    h.extend_from_slice(&2u32.to_le_bytes());                           // 28..32 max_seq
-    h.extend_from_slice(&64u32.to_le_bytes());                          // 32..36 ... wait: quant
-    h.truncate(32);
-    h.extend_from_slice(&QUANT_Q8_0.to_le_bytes());                     // 32..36 quant
-    h.extend_from_slice(&10000.0f32.to_bits().to_le_bytes());           // 36..40 rope_theta
-    h.extend_from_slice(&flags.to_le_bytes());                          // 40..44 flags
-    h.extend_from_slice(&payload_crc32.to_le_bytes());                  // 44..48 crc32
-    h.extend_from_slice(&payload_len.to_le_bytes());                    // 48..56 payload_len
-    h.extend_from_slice(&0u32.to_le_bytes());                           // 56..60 reserved
-    h.extend_from_slice(&0u32.to_le_bytes());                           // 60..64 reserved
-    h.extend_from_slice(&1u32.to_le_bytes());                           // 64..68 BOS
-    h.extend_from_slice(&2u32.to_le_bytes());                           // 68..72 EOS
-    h.extend_from_slice(&1e-5f32.to_bits().to_le_bytes());              // 72..76 RMS epsilon
-    h.extend_from_slice(&0u32.to_le_bytes());                           // 76..80 reserved
+    h.extend_from_slice(&NXM_MAGIC);                         // 0..4
+    h.extend_from_slice(&NXM_VERSION_CHAT.to_le_bytes());    // 4..8
+    h.extend_from_slice(&32u32.to_le_bytes());                // 8..12 vocab
+    h.extend_from_slice(&64u32.to_le_bytes());                // 12..16 dim
+    h.extend_from_slice(&128u32.to_le_bytes());               // 16..20 hidden_dim
+    h.extend_from_slice(&2u32.to_le_bytes());                 // 20..24 n_layers
+    h.extend_from_slice(&4u32.to_le_bytes());                 // 24..28 n_heads
+    h.extend_from_slice(&2u32.to_le_bytes());                 // 28..32 n_kv_heads
+    h.extend_from_slice(&64u32.to_le_bytes());                // 32..36 max_seq
+    h.extend_from_slice(&QUANT_Q8_0.to_le_bytes());            // 36..40 quant
+    h.extend_from_slice(&10000.0f32.to_bits().to_le_bytes());  // 40..44 rope_theta
+    h.extend_from_slice(&flags.to_le_bytes());               // 44..48 flags
+    h.extend_from_slice(&payload_crc32.to_le_bytes());       // 48..52 CRC-32
+    h.extend_from_slice(&payload_len.to_le_bytes());         // 52..60 payload_len
+    h.extend_from_slice(&0u32.to_le_bytes());                // 60..64 reserved
+    h.extend_from_slice(&1u32.to_le_bytes());                // 64..68 BOS
+    h.extend_from_slice(&2u32.to_le_bytes());                // 68..72 EOS
+    h.extend_from_slice(&1e-5f32.to_bits().to_le_bytes());    // 72..76 RMS epsilon
+    h.extend_from_slice(&0u32.to_le_bytes());                // 76..80 reserved
     assert_eq!(h.len(), NXM_CHAT_HEADER_SIZE);
     h.extend_from_slice(payload);
     h
@@ -46,6 +39,11 @@ fn valid_v2_header_with_crc_passes() {
     let hdr = NxmHeader::parse(&file).expect("valid NXM v2 must parse");
     assert_eq!(hdr.version, NXM_VERSION_CHAT);
     assert_eq!(hdr.dim, 64);
+    assert_eq!(hdr.hidden_dim, 128);
+    assert_eq!(hdr.n_layers, 2);
+    assert_eq!(hdr.n_heads, 4);
+    assert_eq!(hdr.n_kv_heads, 2);
+    assert_eq!(hdr.max_seq, 64);
     assert_eq!(hdr.head_dim(), 16);
     assert_eq!(hdr.kv_dim(), 32);
     assert_eq!(hdr.payload_crc32, crc);
