@@ -33,6 +33,105 @@ const ONBOARDING_TOPICS: [&str; 7] = [
     "les modifications qui doivent être confirmées avant application",
 ];
 
+const APP_LIMIT: usize = 2048;
+static ACTIVE_APP: crate::sync::Mutex<Option<u64>> = crate::sync::Mutex::new(None);
+
+fn app_binary(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 12 || data.len() > APP_LIMIT || !data.starts_with(b"NAP1") {
+        return None;
+    }
+    let len = u32::from_le_bytes(data[4..8].try_into().ok()?) as usize;
+    (len == data.len() - 8 && len % 4 == 0).then_some(&data[8..])
+}
+
+fn app_path(name: &str) -> Option<String> {
+    let (base, extension) = name.split_once('.')?;
+    if base.is_empty() || base.len() > 8 || !extension.eq_ignore_ascii_case("NAP")
+        || !base.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return None;
+    }
+    Some(format!("/disk/{}", name.to_ascii_uppercase()))
+}
+
+fn app_error(status: &str, error: &str) -> Vec<u8> {
+    let body = format!("{{\"error\":\"{}\"}}\n", error);
+    http_response(status, "application/json", None, body.as_bytes())
+}
+
+fn app_request(method: &str, route: &str, query: &str, body: &[u8]) -> Vec<u8> {
+    let mut active = ACTIVE_APP.lock();
+    if active.is_some_and(scheduler::is_task_exited) {
+        *active = None;
+    }
+
+    match (method, route) {
+        ("GET", "/api/v1/apps") => {
+            let Ok(entries) = vfs::list_dir("/disk") else {
+                return app_error("503 Service Unavailable", "storage_unavailable");
+            };
+            let mut out = format!("{{\"active_pid\":{},\"apps\":[",
+                active.map(|pid| format!("{}", pid)).unwrap_or_else(|| String::from("null")));
+            let mut separator = "";
+            for entry in entries.iter().filter(|entry| !entry.is_dir && app_path(&entry.name).is_some()).take(32) {
+                out.push_str(&format!("{}\"{}\"", separator, json_escape(&entry.name)));
+                separator = ",";
+            }
+            out.push_str("]}\n");
+            http_response("200 OK", "application/json", None, out.as_bytes())
+        }
+        ("POST", "/api/v1/apps/install" | "/api/v1/apps/run") => {
+            let Some(name) = query_param(query, "name") else {
+                return app_error("400 Bad Request", "invalid_app_name");
+            };
+            let Some(path) = app_path(&name) else {
+                return app_error("400 Bad Request", "invalid_app_name");
+            };
+            if route.ends_with("/install") {
+                if app_binary(body).is_none() {
+                    return app_error("400 Bad Request", "invalid_app_package");
+                }
+                if vfs::write_file(&path, body).and_then(|_| vfs::sync()).is_err() {
+                    return app_error("503 Service Unavailable", "storage_unavailable");
+                }
+                return http_response("201 Created", "application/json", None, b"{\"installed\":true}\n");
+            }
+            if active.is_some() {
+                return app_error("409 Conflict", "app_already_running");
+            }
+            let bytes = match vfs::read_disk_file_with_limit(&path, APP_LIMIT) {
+                Ok(bytes) => bytes,
+                Err(vfs::VfsError::NotFound) => return app_error("404 Not Found", "app_not_found"),
+                Err(_) => return app_error("409 Conflict", "app_unreadable"),
+            };
+            let Some(binary) = app_binary(&bytes) else {
+                return app_error("400 Bad Request", "invalid_app_package");
+            };
+            let Ok(l0) = crate::arch::mmu::create_user_l0() else {
+                return app_error("503 Service Unavailable", "app_memory_unavailable");
+            };
+            let (entry, stack) = match crate::arch::mmu::map_user_binary(l0, binary) {
+                Ok(mapped) => mapped,
+                Err(_) => {
+                    crate::arch::mmu::free_user_l0(l0);
+                    return app_error("503 Service Unavailable", "app_memory_unavailable");
+                }
+            };
+            let pid = scheduler::spawn_restricted_app(&name, l0, entry, stack);
+            *active = Some(pid);
+            let out = format!("{{\"pid\":{}}}\n", pid);
+            http_response("201 Created", "application/json", None, out.as_bytes())
+        }
+        ("POST", "/api/v1/apps/stop") => {
+            if let Some(pid) = *active {
+                scheduler::kill_task(pid);
+            }
+            http_response("200 OK", "application/json", None, b"{\"stop_requested\":true}\n")
+        }
+        _ => app_error("405 Method Not Allowed", "method_not_allowed"),
+    }
+}
+
 pub fn start() {
     if let Err(e) = services::register_daemon(
         "web-admin",
@@ -952,6 +1051,12 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
             body.push_str("]}\n");
             http_response("200 OK", "application/json", None, body.as_bytes())
         }
+        (verb, "/api/v1/apps" | "/api/v1/apps/install" | "/api/v1/apps/run" | "/api/v1/apps/stop") => {
+            if security::authorize(&session, PERM_WRITE_VFS, "web_apps").is_err() {
+                return app_error("403 Forbidden", "permission_denied");
+            }
+            app_request(verb, path, query, body_bytes)
+        }
         (verb, "/api/v1/onboarding" | "/api/v1/onboarding/question") => {
             if security::authorize(&session, PERM_AI_ADMIN, "web_onboarding").is_err() {
                 return http_response("403 Forbidden", "application/json", None,
@@ -1383,6 +1488,7 @@ pre{background:#090d12;border:1px solid var(--bd);border-radius:6px;padding:10px
       <button class="tab" data-section="vfs" onclick="showTab('vfs',this)">Storage &amp; Files</button>
       <button class="tab" data-section="net" onclick="showTab('net',this)">Network</button>
       <button class="tab" data-section="ai" onclick="showTab('ai',this)">Assistant IA</button>
+      <button class="tab" data-section="apps" onclick="showTab('apps',this)">Applications</button>
       <button class="tab" data-section="users" onclick="showTab('users',this)">Users &amp; Audit</button>
       <button class="tab" data-section="logs" onclick="showTab('logs',this)">Kernel Logs</button>
     </div>
@@ -1420,6 +1526,18 @@ pre{background:#090d12;border:1px solid var(--bd);border-radius:6px;padding:10px
       </form>
       <details><summary>Diagnostics du moteur</summary><pre id="ai-pre"></pre></details>
     </div>
+    <div id="tab-apps" class="card hide">
+      <h3>Applications NexOS</h3>
+      <p class="mut">Installe un paquet NexOS .NAP compilé et vérifié. La sortie de l’application apparaît sur la console série.</p>
+      <form class="row" id="app-install">
+        <label>Paquet <input id="app-file" type="file" accept=".nap" required></label>
+        <button id="app-install-button" type="submit" class="btn-acc">Installer</button>
+      </form>
+      <p id="app-status" role="status"></p>
+      <p id="app-running"></p>
+      <div id="app-list" class="row"></div>
+      <button id="app-stop" type="button" class="hide">Arrêter l’application</button>
+    </div>
     <div id="tab-users" class="card hide">
       <div class="row">
         <input id="u-name" placeholder="username"><input id="u-pass" type="password" placeholder="password (>=8)">
@@ -1440,7 +1558,7 @@ const el=id=>document.getElementById(id);
 const show=(id,visible)=>el(id).classList.toggle('hide',!visible);
 const navSearch=document.getElementById('nav-search');
 const navTabs=[...document.querySelectorAll('.tab[data-section]')];
-const sectionTerms={svc:'services',tasks:'processus tâches',vfs:'stockage disque fichiers',net:'réseau ip',ai:'assistant chat modèle',users:'utilisateurs sécurité',logs:'journaux console'};
+const sectionTerms={svc:'services',tasks:'processus tâches',vfs:'stockage disque fichiers',net:'réseau ip',ai:'assistant chat modèle',apps:'applications installer paquet',users:'utilisateurs sécurité',logs:'journaux console'};
 function normalized(value){return value.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');}
 navSearch.addEventListener('input',()=>{
   const text=normalized(navSearch.value.trim());
@@ -1610,7 +1728,7 @@ function showDash(){
 }
 function showTab(t,btn){
   curTab=t;document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));btn.classList.add('active');
-  ['svc','tasks','vfs','net','ai','users','logs'].forEach(id=>document.getElementById('tab-'+id).classList.toggle('hide',id!==t));
+  ['svc','tasks','vfs','net','ai','apps','users','logs'].forEach(id=>document.getElementById('tab-'+id).classList.toggle('hide',id!==t));
   refreshAll();
 }
 async function refreshAll(){
@@ -1639,6 +1757,7 @@ async function refreshAll(){
       ? 'Modèle embarqué : '+state.model_path
       : 'Chargez un modèle NexOS .nxm depuis le disque du Pi.';
   }
+  else if(curTab==='apps'){await loadApps();}
   else if(curTab==='users'){
     const ru=await api('/api/v1/users');
     if(ru.ok){const u=await ru.json();document.getElementById('usr-body').innerHTML=u.users.map(x=>`<tr><td>${esc(x.username)}</td><td>${esc(x.role)}</td><td>${x.failed_attempts}</td><td>${x.locked}</td><td><button class="btn-bad" onclick="delUser('${esc(x.username)}')">Delete</button></td></tr>`).join('');}
@@ -1646,6 +1765,53 @@ async function refreshAll(){
     if(ra.ok){const a=await ra.json();document.getElementById('audit-pre').textContent=a.events.join('\n');}
   }else if(curTab==='logs'){document.getElementById('logs-pre').textContent=await(await api('/api/logs')).text();}
 }
+async function loadApps(){
+  const response=await api('/api/v1/apps');
+  const list=el('app-list');
+  list.replaceChildren();
+  show('app-install',response.ok);
+  if(!response.ok){
+    el('app-running').textContent=response.status===403?'Accès réservé à l’administrateur.':'Disque indisponible.';
+    show('app-stop',false);
+    return;
+  }
+  const state=await response.json();
+  el('app-running').textContent=state.active_pid?'Application en cours (PID '+state.active_pid+').':'';
+  show('app-stop',Boolean(state.active_pid));
+  for(const name of state.apps){
+    const button=document.createElement('button');
+    button.type='button';
+    button.textContent='Lancer '+name;
+    button.disabled=Boolean(state.active_pid);
+    button.addEventListener('click',()=>appAction('/run?name='+encodeURIComponent(name),undefined,'Application lancée.'));
+    list.append(button);
+  }
+  if(!state.apps.length)list.textContent='Aucun paquet installé.';
+}
+async function appAction(path,body,success){
+  try{
+    const response=await api('/api/v1/apps'+path,{method:'POST',body});
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||'Opération impossible.');
+    el('app-status').textContent=success;
+    await loadApps();
+  }catch(error){el('app-status').textContent=error.message;}
+}
+el('app-install').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const file=el('app-file').files[0];
+  if(!file)return;
+  if(!/^[a-z0-9_-]{1,8}\.nap$/i.test(file.name)||file.size>2048){
+    el('app-status').textContent='Choisis un paquet .NAP de 2 Kio maximum, avec un nom court.';
+    return;
+  }
+  const button=el('app-install-button');
+  button.disabled=true;
+  try{
+    await appAction('/install?name='+encodeURIComponent(file.name),file,'Paquet enregistré sur le disque.');
+  }finally{button.disabled=false;}
+});
+el('app-stop').addEventListener('click',()=>appAction('/stop',undefined,'Arrêt demandé.'));
 async function svcAct(op,n){await api('/api/v1/services/'+op+'?name='+encodeURIComponent(n),{method:'POST'});refreshAll();}
 async function loadVfs(){
   const p=document.getElementById('vfs-path').value.trim()||'/';

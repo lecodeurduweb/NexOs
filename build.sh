@@ -84,7 +84,24 @@ build_sd() {
     ls -lh build/rpi4/nexos-rpi4-sd.img
 }
 
+build_app() {
+    if [[ -z "${NEXOS_APP_SOURCE:-}" || ! -f "$NEXOS_APP_SOURCE" || "$NEXOS_APP_SOURCE" != *.c ]]; then
+        echo "ERROR: set NEXOS_APP_SOURCE to a reviewed local C source." >&2
+        exit 1
+    fi
+    mkdir -p build/userspace
+    aarch64-linux-gnu-gcc -B/usr/bin/aarch64-linux-gnu- -ffreestanding -fno-pic -nostdlib -nostartfiles -static -Os \
+        -mgeneral-regs-only -Wl,-T,userspace/app.ld -Wl,--build-id=none -I userspace \
+        userspace/crt0.S userspace/app_main.c "$(realpath -- "$NEXOS_APP_SOURCE")" -o build/userspace/app.elf
+    "$OBJCOPY" -O binary build/userspace/app.elf build/userspace/app.bin
+    python3 -c 'from pathlib import Path; import struct; raw = Path("build/userspace/app.bin").read_bytes(); assert 4 <= len(raw) <= 2040 and len(raw) % 4 == 0; Path("build/userspace/APP.NAP").write_bytes(b"NAP1" + struct.pack("<I", len(raw)) + raw)'
+    ls -lh build/userspace/APP.NAP
+}
+
 case "$TARGET" in
+    app)
+        build_app
+        ;;
     qemu|qemu_virt)
         build_qemu
         ;;
@@ -99,7 +116,7 @@ case "$TARGET" in
         build_rpi4
         ;;
     *)
-        echo "Usage: $0 [qemu|rpi4|sd|all]" >&2
+        echo "Usage: $0 [app|qemu|rpi4|sd|all]" >&2
         exit 1
         ;;
 esac

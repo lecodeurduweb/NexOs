@@ -99,3 +99,22 @@ Le récapitulatif est temporaire dans le navigateur. Terminer l’entretien écr
 sur le disque du Pi un marqueur de fin, valable pour tous les navigateurs.
 Les réponses ne sont pas conservées sur le disque et ne modifient aucun
 paramètre automatiquement.
+
+## 5. Installer une petite application sans reflasher
+
+Compiler un paquet autonome à partir d’un fichier C local relu :
+
+```bash
+NEXOS_APP_SOURCE=/chemin/application.c ./build.sh app
+```
+
+Le fichier produit est `build/userspace/APP.NAP`. Dans la console embarquée,
+ouvrir **Applications**, choisir le paquet, puis cliquer sur **Installer**.
+Le paquet est enregistré sur le disque et reste disponible après redémarrage.
+**Lancer APP.NAP** crée un processus EL0. Sa sortie est visible sur l’UART.
+
+Ce premier format est limité à 2 Kio par paquet. Le processus dispose des
+appels système de sortie série, d’attente, de durée d’activité et de fin de
+processus. Il ne dispose pas des appels de modification du disque, de
+l’alimentation ou du réseau. Les applications réseau et les programmes plus
+gros demandent un format et une politique d’accès adaptés.

@@ -334,6 +334,10 @@ impl<D: BlockDevice> Fat32<D> {
     }
 
     pub fn read_file(&mut self, rel_path: &str) -> Result<Vec<u8>, FatError> {
+        self.read_file_with_limit(rel_path, usize::MAX)
+    }
+
+    pub fn read_file_with_limit(&mut self, rel_path: &str, limit: usize) -> Result<Vec<u8>, FatError> {
         let (parent_path, leaf) = Self::split_parent(rel_path)?;
         let dir_cluster = self.resolve_dir_cluster(parent_path)?;
         let target = Self::to_83_name(leaf);
@@ -350,7 +354,7 @@ impl<D: BlockDevice> Fat32<D> {
 
         let cluster_bytes = (self.sectors_per_cluster * self.bytes_per_sector) as usize;
         let max_fs_bytes = (self.total_clusters as u64).saturating_mul(cluster_bytes as u64);
-        if (entry.size as u64) > max_fs_bytes {
+        if (entry.size as u64) > max_fs_bytes || entry.size as usize > limit {
             return Err(FatError::CorruptFs);
         }
 

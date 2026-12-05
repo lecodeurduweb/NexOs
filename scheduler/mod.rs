@@ -74,6 +74,7 @@ struct Task {
     switches: u64,
     is_user: bool,
     owns_l0: bool,
+    restricted_app: bool,
     affinity_mask: u8,
     running_on_cpu: Option<usize>,
     last_cpu: u8,
@@ -156,6 +157,7 @@ pub fn init() {
         switches: 1,
         is_user: false,
         owns_l0: false,
+        restricted_app: false,
         affinity_mask: 1 << 0,
         running_on_cpu: Some(0),
         last_cpu: 0,
@@ -202,6 +204,7 @@ pub fn prepare_cpu_idle(cpu_idx: usize) {
         switches: 1,
         is_user: false,
         owns_l0: false,
+        restricted_app: false,
         affinity_mask: 1u8 << cpu_idx,
         running_on_cpu: Some(cpu_idx),
         last_cpu: cpu_idx as u8,
@@ -280,6 +283,7 @@ pub fn spawn_kernel_on(
             switches: 0,
             is_user: false,
             owns_l0: false,
+        restricted_app: false,
             affinity_mask: eff_affinity,
             running_on_cpu: None,
             last_cpu: my_cpu as u8,
@@ -309,7 +313,7 @@ pub fn spawn_user(
     user_sp: u64,
     arg0: u64,
 ) -> u64 {
-    spawn_user_inner(name, priority, ttbr0_paddr, true, user_entry, user_sp, arg0)
+    spawn_user_inner(name, priority, ttbr0_paddr, (true, false), user_entry, user_sp, arg0)
 }
 
 /// Spawn an EL0 user thread sharing an existing `ttbr0_paddr` address space (`owns_l0 = false`).
@@ -321,14 +325,26 @@ pub fn spawn_user_thread(
     user_sp: u64,
     arg0: u64,
 ) -> u64 {
-    spawn_user_inner(name, priority, ttbr0_paddr, false, user_entry, user_sp, arg0)
+    spawn_user_inner(name, priority, ttbr0_paddr, (false, false), user_entry, user_sp, arg0)
+}
+
+pub fn spawn_restricted_app(name: &str, l0: u64, entry: u64, stack: u64) -> u64 {
+    spawn_user_inner(name, 100, l0, (true, true), entry, stack, 0)
+}
+
+pub fn current_is_restricted_app() -> bool {
+    let cpu = smp::cpu_id();
+    let sched = SCHEDULER.lock();
+    sched.current_idx[cpu]
+        .and_then(|index| sched.tasks.get(index))
+        .is_some_and(|task| task.restricted_app)
 }
 
 fn spawn_user_inner(
     name: &str,
     priority: u8,
     ttbr0_paddr: u64,
-    owns_l0: bool,
+    (owns_l0, restricted_app): (bool, bool),
     user_entry: u64,
     user_sp: u64,
     arg0: u64,
@@ -371,6 +387,7 @@ fn spawn_user_inner(
             switches: 0,
             is_user: true,
             owns_l0,
+            restricted_app,
             affinity_mask: 0xFF,
             running_on_cpu: None,
             last_cpu: my_cpu as u8,

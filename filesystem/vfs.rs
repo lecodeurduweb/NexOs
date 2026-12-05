@@ -351,6 +351,14 @@ pub fn read_file(path: &str) -> Result<Vec<u8>, VfsError> {
     Err(VfsError::InvalidPath)
 }
 
+pub fn read_disk_file_with_limit(path: &str, limit: usize) -> Result<Vec<u8>, VfsError> {
+    let relative = path.strip_prefix("/disk/").ok_or(VfsError::InvalidPath)?;
+    let relative = normalize_rel(relative)?;
+    let mut vfs = VFS.lock();
+    let fs = vfs.disk_fs.as_mut().ok_or(VfsError::NotMounted)?;
+    Ok(fs.read_file_with_limit(&relative, limit)?)
+}
+
 pub fn write_file(path: &str, data: &[u8]) -> Result<(), VfsError> {
     let mut vfs = VFS.lock();
     if let Some(rel_raw) = path.strip_prefix("/ram/") {

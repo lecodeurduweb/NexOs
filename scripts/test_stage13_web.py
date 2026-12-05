@@ -16,6 +16,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 
 def http_req(url, method="GET", headers=None, data=None):
@@ -77,6 +78,9 @@ def basic_auth(user, pw):
 
 
 def main():
+    subprocess.run(["./build.sh", "app"], check=True,
+                   env={**os.environ, "NEXOS_APP_SOURCE": "tests/app_package.c"})
+    package = Path("build/userspace/APP.NAP").read_bytes()
     # Start from a clean unprovisioned FAT32 disk image
     subprocess.run(["python3", "scripts/mk_test_disk.py"], check=True)
 
@@ -187,6 +191,28 @@ def main():
         assert code == 422 and json.loads(body)["error"] == "invalid_model_question"
         code, body = https_req(onboarding, method="POST", headers=bearer)
         assert code == 200 and json.loads(body)["complete"] is True
+
+        apps_url = f"{sbase}/api/v1/apps"
+        code, _ = https_req(apps_url + "/install?name=APP.NAP", method="POST",
+                            headers=basic_auth("view1", view_pw), data=package)
+        assert code == 403
+        code, _ = https_req(apps_url + "/install?name=APP.NAP", method="POST",
+                            headers=bearer, data=package[:-1])
+        assert code == 400
+        code, _ = https_req(apps_url + "/install?name=APP.NAP", method="POST",
+                            headers=bearer, data=package)
+        assert code == 201
+        code, body = https_req(apps_url, headers=bearer)
+        assert code == 200 and "APP.NAP" in json.loads(body)["apps"]
+        code, body = https_req(apps_url + "/run?name=APP.NAP", method="POST", headers=bearer)
+        assert code == 201 and json.loads(body)["pid"] > 0
+        deadline = time.monotonic() + 5.0
+        signature = b"NexOS app: restricted EL0 verified"
+        while signature not in buf and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                buf += os.read(master, 8192)
+        assert signature in buf
+        print("[App] TLS upload, install, launch and EL0 syscall restrictions verified.")
 
         # Cannot delete sole admin rootadm -> 403
         code, _ = https_req(f"{sbase}/api/v1/users?user=rootadm", method="DELETE", headers=bearer)
@@ -425,6 +451,8 @@ def main():
             headers=reboot_bearer,
         )
         assert code == 200
+        code, packages = https_req("https://127.0.0.1:18443/api/v1/apps", headers=reboot_bearer)
+        assert code == 200 and "APP.NAP" in json.loads(packages)["apps"]
         code, interview = https_req("https://127.0.0.1:18443/api/v1/onboarding", headers=reboot_bearer)
         assert code == 200 and json.loads(interview)["complete"] is True
         reboot_memory = json.loads(body)["memory"]

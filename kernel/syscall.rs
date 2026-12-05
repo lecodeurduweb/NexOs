@@ -88,6 +88,13 @@ pub fn handle_syscall(frame: &mut TrapFrame) -> usize {
     let a1 = frame.x[1];
     let a2 = frame.x[2];
 
+    if !matches!(num, SYS_WRITE | SYS_EXIT | SYS_YIELD | SYS_GETPID | SYS_UPTIME_MS | SYS_SLEEP_MS)
+        && scheduler::current_is_restricted_app()
+    {
+        frame.x[0] = EACCES as u64;
+        return tf_ptr;
+    }
+
     match num {
         SYS_WRITE => {
             let _fd = a0;
