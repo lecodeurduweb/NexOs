@@ -172,6 +172,22 @@ def main():
             c, _ = https_req(f"{sbase}/api/v1/users?user={u}&pass={p}&role={r}", method="POST", headers=bearer)
             assert c == 201
 
+        # First-boot interview runs under administrator authorization.
+        onboarding = f"{sbase}/api/v1/onboarding"
+        code, _ = https_req(onboarding, headers=basic_auth("view1", view_pw))
+        assert code == 403
+        code, body = https_req(onboarding, headers=bearer)
+        assert code == 200 and json.loads(body) == {
+            "complete": False, "steps": 7, "model_loaded": True,
+        }
+        code, body = https_req(onboarding + "/question", method="POST", headers=bearer, data=b"step=7")
+        assert code == 400 and json.loads(body)["error"] == "invalid_step"
+        # The test model exercises inference, but has synthetic, non-conversational weights.
+        code, body = https_req(onboarding + "/question", method="POST", headers=bearer, data=b"step=0")
+        assert code == 422 and json.loads(body)["error"] == "invalid_model_question"
+        code, body = https_req(onboarding, method="POST", headers=bearer)
+        assert code == 200 and json.loads(body)["complete"] is True
+
         # Cannot delete sole admin rootadm -> 403
         code, _ = https_req(f"{sbase}/api/v1/users?user=rootadm", method="DELETE", headers=bearer)
         assert code == 403
@@ -409,6 +425,8 @@ def main():
             headers=reboot_bearer,
         )
         assert code == 200
+        code, interview = https_req("https://127.0.0.1:18443/api/v1/onboarding", headers=reboot_bearer)
+        assert code == 200 and json.loads(interview)["complete"] is True
         reboot_memory = json.loads(body)["memory"]
         assert isinstance(reboot_memory, list)
         print("[11] Cold-reboot /disk/NEXUSERS.DB persistence + locked setup + TLS 1.3 login VERIFIED!")

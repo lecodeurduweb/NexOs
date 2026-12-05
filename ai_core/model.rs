@@ -190,14 +190,7 @@ impl NxmModel {
         }))
     }
 
-    pub fn clear_kv_cache(&mut self) {
-        for layer in self.kv_cache.iter_mut() {
-            layer.k.fill(0.0);
-            layer.v.fill(0.0);
-        }
-    }
-
-    pub fn forward_token(&mut self, token: usize, pos: usize) -> &[f32] {
+    fn forward_token(&mut self, token: usize, pos: usize, project_logits: bool) {
         let dim = self.hdr.dim;
         let kv_dim = self.hdr.kv_dim();
         let head_dim = self.hdr.head_dim();
@@ -294,11 +287,12 @@ impl NxmModel {
             }
         }
 
-        // Final RMSNorm & Logits projection (using NEON GEMV)
-        rmsnorm(&mut self.xb, &self.x, &self.rms_final);
-        let cls_mat = self.w_cls.as_deref().unwrap_or(&self.tok_emb);
-        gemv_q8_0(&mut self.logits, cls_mat, &self.xb, self.hdr.vocab_size, dim);
-        &self.logits
+        // Prompt positions before the last only materialize the causal K/V cache.
+        if project_logits {
+            rmsnorm(&mut self.xb, &self.x, &self.rms_final);
+            let cls_mat = self.w_cls.as_deref().unwrap_or(&self.tok_emb);
+            gemv_q8_0(&mut self.logits, cls_mat, &self.xb, self.hdr.vocab_size, dim);
+        }
     }
 
     fn sample_next(&mut self, temp_x100: u32, top_k: usize) -> usize {
@@ -353,12 +347,11 @@ impl NxmModel {
         mut on_piece: F,
     ) -> InferResult {
         ABORT_FLAG.store(false, Ordering::Release);
-        self.clear_kv_cache();
-
-        let prompt_ids = self.tokenizer.encode(prompt, true);
-        let prompt_len = prompt_ids.len().max(1);
         let freq = timer::read_cntfrq().max(1);
         let t0 = timer::read_cntpct();
+        // Positions are overwritten in order, and attention only reads positions 0..=pos.
+        let prompt_ids = self.tokenizer.encode(prompt, true);
+        let prompt_len = prompt_ids.len().max(1);
 
         let mut pos = 0usize;
         let mut next_tok = 1usize;
@@ -366,9 +359,10 @@ impl NxmModel {
             if pos >= self.hdr.max_seq {
                 break;
             }
-            let _ = self.forward_token(tok, pos);
+            let last_prompt = idx + 1 == prompt_ids.len();
+            self.forward_token(tok, pos, last_prompt);
             pos += 1;
-            if idx + 1 == prompt_ids.len() {
+            if last_prompt {
                 next_tok = self.sample_next(temp_x100, top_k);
             }
         }
@@ -385,14 +379,14 @@ impl NxmModel {
             if next_tok == TOKEN_EOS || pos >= self.hdr.max_seq {
                 break;
             }
-            let piece = String::from(self.tokenizer.decode_token(next_tok));
+            let piece = self.tokenizer.decode_token(next_tok);
             if !piece.is_empty() {
-                on_piece(&piece);
-                output.push_str(&piece);
+                on_piece(piece);
+                output.push_str(piece);
             }
             generated += 1;
 
-            let _ = self.forward_token(next_tok, pos);
+            self.forward_token(next_tok, pos, true);
             pos += 1;
             next_tok = self.sample_next(temp_x100, top_k);
         }
@@ -400,7 +394,7 @@ impl NxmModel {
         let dt_cnt = timer::read_cntpct().saturating_sub(t0);
         let elapsed_us = (dt_cnt * 1_000_000) / freq;
         let elapsed_ms = elapsed_us / 1000;
-        let total_toks = generated.max(1) as u64;
+        let total_toks = generated as u64;
         let tokens_per_sec_x100 = if elapsed_us > 0 {
             (total_toks * 100_000_000) / elapsed_us
         } else {

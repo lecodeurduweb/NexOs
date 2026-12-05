@@ -22,6 +22,8 @@ struct VocabEntry {
 pub struct NxmTokenizer {
     vocab: Vec<VocabEntry>,
     byte_tokens: Vec<Option<usize>>,
+    lead_offsets: [usize; 257],
+    lead_ids: Vec<u16>,
 }
 
 impl NxmTokenizer {
@@ -63,7 +65,26 @@ impl NxmTokenizer {
             });
         }
 
-        Ok(Self { vocab, byte_tokens })
+        let mut lead_offsets = [0; 257];
+        for entry in vocab.iter().skip(3) {
+            if let Some(&first) = entry.bytes.first() {
+                lead_offsets[first as usize + 1] += 1;
+            }
+        }
+        for i in 1..lead_offsets.len() {
+            lead_offsets[i] += lead_offsets[i - 1];
+        }
+        let mut lead_ids = vec![0; lead_offsets[256]];
+        let mut next = lead_offsets;
+        // Keep vocabulary order so equal-length/equal-score matches still choose the first ID.
+        for (id, entry) in vocab.iter().enumerate().skip(3) {
+            if let Some(&first) = entry.bytes.first() {
+                let index = &mut next[first as usize];
+                lead_ids[*index] = id as u16;
+                *index += 1;
+            }
+        }
+        Ok(Self { vocab, byte_tokens, lead_offsets, lead_ids })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -84,15 +105,15 @@ impl NxmTokenizer {
             let mut best_len = 0usize;
             let mut best_score = f32::NEG_INFINITY;
 
-            for (id, entry) in self.vocab.iter().enumerate().skip(3) {
+            let lead = bytes[pos] as usize;
+            for &id in &self.lead_ids[self.lead_offsets[lead]..self.lead_offsets[lead + 1]] {
+                let id = id as usize;
+                let entry = &self.vocab[id];
                 let elen = entry.bytes.len();
-                if elen == 0 || pos + elen > bytes.len() {
-                    continue;
-                }
                 if elen < best_len {
                     continue;
                 }
-                if &bytes[pos..pos + elen] == entry.bytes.as_slice() {
+                if bytes[pos..].starts_with(&entry.bytes) {
                     if elen > best_len || entry.score > best_score {
                         best_id = Some(id);
                         best_len = elen;

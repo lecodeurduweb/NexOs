@@ -110,10 +110,15 @@ pub fn init() {
     AI_READY.store(true, Ordering::Release);
 
     // Auto-load /disk/MODEL.NXM if present on persistent storage
-    if vfs::is_disk_mounted() && vfs::read_file("/disk/MODEL.NXM").is_ok() {
-        match load_from_vfs("/disk/MODEL.NXM") {
-            Ok(msg) => klog!(LogLevel::Info, "ai", "Auto-loaded model: {}", msg),
-            Err(e) => klog!(LogLevel::Warn, "ai", "Auto-load /disk/MODEL.NXM skipped: {}", e),
+    if vfs::is_disk_mounted() {
+        let path = "/disk/MODEL.NXM";
+        match vfs::read_file(path) {
+            Ok(bytes) => match load_bytes(path, &bytes) {
+                Ok(msg) => klog!(LogLevel::Info, "ai", "Auto-loaded model: {}", msg),
+                Err(e) => klog!(LogLevel::Warn, "ai", "Auto-load /disk/MODEL.NXM skipped: {}", e),
+            },
+            Err(vfs::VfsError::NotFound) => {}
+            Err(e) => klog!(LogLevel::Warn, "ai", "Auto-load /disk/MODEL.NXM skipped: {:?}", e),
         }
     }
 
@@ -176,11 +181,15 @@ pub fn status() -> AiStatus {
 #[inline(never)]
 pub fn load_from_vfs(path: &str) -> Result<String, String> {
     let bytes = vfs::read_file(path).map_err(|e| format!("VFS read '{}': {:?}", path, e))?;
+    load_bytes(path, &bytes)
+}
+
+fn load_bytes(path: &str, bytes: &[u8]) -> Result<String, String> {
     let budget = {
         let st = AI_STATE.lock();
         effective_budget_bytes(st.configured_ceiling_bytes)
     };
-    let mdl = NxmModel::from_bytes(&bytes, budget).map_err(|e| match e {
+    let mdl = NxmModel::from_bytes(bytes, budget).map_err(|e| match e {
         FormatError::UnsupportedGguf(g) => format!(
             "Unsupported external GGUF v{} ({} tensors): convert to NexOS .nxm v1",
             g.version, g.tensor_count
