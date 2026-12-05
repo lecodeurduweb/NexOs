@@ -56,7 +56,7 @@ fn web_admin_worker(_: usize) -> ! {
         klog!(
             LogLevel::Info,
             "web",
-            "HTTPS TLS 1.3 Admin server listening on TCP :443 (TLS_CHACHA20_POLY1305_SHA256 / Ed25519)"
+            "HTTPS TLS 1.3 Admin server listening on TCP :443 (TLS_CHACHA20_POLY1305_SHA256)"
         );
     }
 

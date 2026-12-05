@@ -9,7 +9,9 @@ fi
 
 QEMU_MEM="${QEMU_MEM:-1024M}"
 QEMU_SMP="${QEMU_SMP:-4}"
-QEMU_NET="${QEMU_NET:--netdev user,id=net0,hostfwd=tcp:127.0.0.1:18080-:80,hostfwd=tcp:127.0.0.1:18443-:443 -device virtio-net-device,netdev=net0}"
+QEMU_HTTP_PORT="${QEMU_HTTP_PORT:-18080}"
+QEMU_HTTPS_PORT="${QEMU_HTTPS_PORT:-18443}"
+QEMU_NET="${QEMU_NET:--netdev user,id=net0,hostfwd=tcp:127.0.0.1:${QEMU_HTTP_PORT}-:80,hostfwd=tcp:127.0.0.1:${QEMU_HTTPS_PORT}-:443 -device virtio-net-device,netdev=net0}"
 QEMU_BLK=""
 if [[ -f "build/test_disk.img" ]]; then
     QEMU_BLK="-drive file=build/test_disk.img,if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0"

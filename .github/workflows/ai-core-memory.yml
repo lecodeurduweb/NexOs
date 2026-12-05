@@ -26,6 +26,7 @@ jobs:
             binutils-aarch64-linux-gnu \
             qemu-system-arm \
             iproute2 \
+            openssl \
             python3
 
       - name: Install Rust toolchain and ARM64 target

@@ -18,6 +18,12 @@ import urllib.error
 import urllib.request
 
 
+HTTP_PORT = int(os.environ.get("QEMU_HTTP_PORT", "18080"))
+HTTPS_PORT = int(os.environ.get("QEMU_HTTPS_PORT", "18443"))
+BASE = f"http://127.0.0.1:{HTTP_PORT}"
+TLS_BASE = f"https://127.0.0.1:{HTTPS_PORT}"
+
+
 def http_req(url, method="GET", headers=None, data=None):
     req = urllib.request.Request(url, method=method, headers=headers or {}, data=data)
     try:
@@ -137,8 +143,8 @@ def main():
         assert m, f"Expected first-boot CSPRNG setup token on UART!\n{uart_text}"
         setup_token = m.group(1)
 
-        base = "http://127.0.0.1:18080"
-        sbase = "https://127.0.0.1:18443"
+        base = BASE
+        sbase = TLS_BASE
 
         # 0. Setup status & zero hardcoded passwords verification
         code, body = http_req(f"{base}/api/v1/setup/status")
@@ -251,10 +257,10 @@ def main():
         # 405 Method Not Allowed, 400 Bad Request, 413 Payload Too Large
         code, _ = http_req(f"{base}/api/services/restart?name=health-svc", method="GET", headers=bearer)
         assert code == 405
-        code, _ = raw_http("127.0.0.1", 18080, b"BADLINE\r\n\r\n")
+        code, _ = raw_http("127.0.0.1", HTTP_PORT, b"BADLINE\r\n\r\n")
         assert code == 400
         big_hdr = b"GET /api/metrics HTTP/1.1\r\nHost: x\r\nX-Pad: " + (b"A" * 2100) + b"\r\n\r\n"
-        code, _ = raw_http("127.0.0.1", 18080, big_hdr)
+        code, _ = raw_http("127.0.0.1", HTTP_PORT, big_hdr)
         assert code == 413
 
         # 6. GET /api/services & GET / & GET /api/logs
@@ -273,8 +279,21 @@ def main():
         assert code == 200 and "Restarted service 'health-svc'" in logs
 
         # 7. TLS 1.3 (:443) Cipher & /api/v1/system + /api/v1/tasks + /api/v1/network
-        cipher = raw_tls_probe("127.0.0.1", 18443)
+        cipher = raw_tls_probe("127.0.0.1", HTTPS_PORT)
         print(f"[7] TLS 1.3 handshake cipher: {cipher}")
+        for scheme in ("ed25519", "ecdsa_secp256r1_sha256"):
+            probe = subprocess.run(
+                ["openssl", "s_client", "-connect", f"127.0.0.1:{HTTPS_PORT}", "-tls1_3",
+                 "-sigalgs", scheme, "-quiet"],
+                input=b"GET /api/v1/setup/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                capture_output=True,
+                timeout=10,
+            )
+            assert probe.stdout.startswith(b"HTTP/1.1 200 OK\r\n"), (
+                f"TLS {scheme} failed: {probe.stderr.decode(errors='replace')}"
+            )
+            print(f"[7] TLS 1.3 {scheme} negotiation and HTTPS request verified")
+
         assert cipher[1] == "TLSv1.3" and "CHACHA20_POLY1305" in cipher[0]
 
         code, body = https_req(f"{sbase}/api/v1/system", headers=bearer)
@@ -605,17 +624,17 @@ def main():
         assert "setup locked" in uart2, f"Expected credential store setup locked on reboot!\n{uart2}"
         assert "one-time setup token=" not in uart2, "Rebooted provisioned disk must NOT emit setup token!"
 
-        code, body = http_req(f"http://127.0.0.1:18080/api/v1/setup/status")
+        code, body = http_req(f"{BASE}/api/v1/setup/status")
         assert code == 200 and json.loads(body)["needs_setup"] is False
         code, body = https_req(
-            f"https://127.0.0.1:18443/api/login",
+            f"{TLS_BASE}/api/login",
             method="POST",
             headers=basic_auth("rootadm", admin_pw),
         )
         assert code == 200 and len(json.loads(body)["token"]) == 64
         reboot_bearer = {"Authorization": f"Bearer {json.loads(body)['token']}"}
         code, body = https_req(
-            f"https://127.0.0.1:18443/api/v1/ai/memory",
+            f"{TLS_BASE}/api/v1/ai/memory",
             headers=reboot_bearer,
         )
         assert code == 200

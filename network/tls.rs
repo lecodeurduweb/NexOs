@@ -5,7 +5,7 @@
 //! - RFC 5869 / RFC 8446 HKDF-SHA256 & Key Schedule
 //! - RFC 8439 ChaCha20-Poly1305 AEAD
 //! - RFC 7748 X25519 ECDHE key exchange
-//! - RFC 8032 Ed25519 signatures + minimal DER X.509 v3 self-signed certificate
+//! - Ed25519 and ECDSA P-256 signatures with self-signed X.509 v3 certificates
 //!
 //! Verified on every boot against RFC test vectors in `self_test()`.
 
@@ -20,6 +20,7 @@ use crate::security::sha256::{constant_time_slice_eq, hmac_sha256, sha256, Sha25
 
 pub const TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 const TLS_NAMED_GROUP_X25519: u16 = 0x001d;
+const TLS_SIG_ECDSA_P256_SHA256: u16 = 0x0403;
 const TLS_SIG_ED25519: u16 = 0x0807;
 
 // ============================================================================
@@ -781,8 +782,12 @@ fn der_set(items: &[Vec<u8>]) -> Vec<u8> {
     der_tlv(0x31, &body)
 }
 
-pub fn build_self_signed_ed25519_cert(seed: &[u8; 32], pk: &[u8; 32]) -> Vec<u8> {
-    let alg_ed25519 = der_seq(&[der_tlv(0x06, &[0x2b, 0x65, 0x70])]); // OID 1.3.101.112
+fn build_self_signed_cert(
+    signature_alg: Vec<u8>,
+    spki_alg: Vec<u8>,
+    pk: &[u8],
+    sign: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
     let version = der_tlv(0xa0, &der_tlv(0x02, &[0x02])); // v3
     let serial = der_tlv(0x02, &[0x01, 0x4e, 0x58, 0x01]);
     let cn_name = der_seq(&[der_set(&[der_seq(&[
@@ -793,10 +798,10 @@ pub fn build_self_signed_ed25519_cert(seed: &[u8; 32], pk: &[u8; 32]) -> Vec<u8>
         der_tlv(0x17, b"260101000000Z"),
         der_tlv(0x17, b"360101000000Z"),
     ]);
-    let mut pk_bits = Vec::with_capacity(33);
+    let mut pk_bits = Vec::with_capacity(1 + pk.len());
     pk_bits.push(0x00); // unused bits = 0
     pk_bits.extend_from_slice(pk);
-    let spki = der_seq(&[alg_ed25519.clone(), der_tlv(0x03, &pk_bits)]);
+    let spki = der_seq(&[spki_alg, der_tlv(0x03, &pk_bits)]);
 
     // Extensions: BasicConstraints(CA:TRUE), SAN(DNS:nexos.local, IP:10.0.2.15, IP:10.77.0.2, IP:127.0.0.1)
     let bc = der_seq(&[
@@ -819,7 +824,7 @@ pub fn build_self_signed_ed25519_cert(seed: &[u8; 32], pk: &[u8; 32]) -> Vec<u8>
     let tbs = der_seq(&[
         version,
         serial,
-        alg_ed25519.clone(),
+        signature_alg.clone(),
         cn_name.clone(),
         validity,
         cn_name,
@@ -827,41 +832,95 @@ pub fn build_self_signed_ed25519_cert(seed: &[u8; 32], pk: &[u8; 32]) -> Vec<u8>
         exts,
     ]);
 
-    let sig = ed25519_sign(seed, &tbs);
-    let mut sig_bits = Vec::with_capacity(65);
+    let sig = sign(&tbs)?;
+    let mut sig_bits = Vec::with_capacity(1 + sig.len());
     sig_bits.push(0x00);
     sig_bits.extend_from_slice(&sig);
-
-    der_seq(&[tbs, alg_ed25519, der_tlv(0x03, &sig_bits)])
+    Some(der_seq(&[tbs, signature_alg, der_tlv(0x03, &sig_bits)]))
 }
 
-// ============================================================================
-// 6. RFC 8446 TLS 1.3 Server State Machine
-// ============================================================================
+#[derive(Clone, Copy)]
+enum SignatureScheme {
+    Ed25519,
+    EcdsaP256,
+}
+
+impl SignatureScheme {
+    fn code(self) -> u16 {
+        match self {
+            Self::Ed25519 => TLS_SIG_ED25519,
+            Self::EcdsaP256 => TLS_SIG_ECDSA_P256_SHA256,
+        }
+    }
+
+    fn sign(self, key: &[u8; 32], message: &[u8]) -> Option<Vec<u8>> {
+        match self {
+            Self::Ed25519 => Some(ed25519_sign(key, message).to_vec()),
+            Self::EcdsaP256 => {
+                use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+                let key = SigningKey::from_slice(key).ok()?;
+                let signature: Signature = key.try_sign(message).ok()?;
+                Some(signature.to_der().as_bytes().to_vec())
+            }
+        }
+    }
+
+    fn certificate(self, key: &[u8; 32]) -> Option<Vec<u8>> {
+        let sign = |message: &[u8]| self.sign(key, message);
+        match self {
+            Self::Ed25519 => {
+                let algorithm = der_seq(&[der_tlv(0x06, &[0x2b, 0x65, 0x70])]);
+                build_self_signed_cert(algorithm.clone(), algorithm, &ed25519_public_key(key), sign)
+            }
+            Self::EcdsaP256 => {
+                let signature_alg = der_seq(&[der_tlv(
+                    0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02],
+                )]);
+                let spki_alg = der_seq(&[
+                    der_tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]),
+                    der_tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]),
+                ]);
+                let key = p256::ecdsa::SigningKey::from_slice(key).ok()?;
+                let pk = key.verifying_key().to_encoded_point(false);
+                build_self_signed_cert(signature_alg, spki_alg, pk.as_bytes(), sign)
+            }
+        }
+    }
+}
 
 struct ServerIdentity {
-    ed_seed: [u8; 32],
+    key: [u8; 32],
     cert_der: Vec<u8>,
 }
 
-static SERVER_ID: crate::sync::SpinLock<Option<ServerIdentity>> =
-    crate::sync::SpinLock::new(None);
+static ED25519_ID: crate::sync::SpinLock<Option<ServerIdentity>> = crate::sync::SpinLock::new(None);
+static ECDSA_ID: crate::sync::SpinLock<Option<ServerIdentity>> = crate::sync::SpinLock::new(None);
 
-fn ensure_server_identity() -> Option<([u8; 32], Vec<u8>)> {
-    let mut guard = SERVER_ID.lock();
+fn ensure_server_identity(scheme: SignatureScheme) -> Option<([u8; 32], Vec<u8>)> {
+    let identity = match scheme {
+        SignatureScheme::Ed25519 => &ED25519_ID,
+        SignatureScheme::EcdsaP256 => &ECDSA_ID,
+    };
+    let mut guard = identity.lock();
     if let Some(id) = guard.as_ref() {
-        return Some((id.ed_seed, id.cert_der.clone()));
+        return Some((id.key, id.cert_der.clone()));
     }
-    let mut ed_seed = [0u8; 32];
-    csprng::fill_bytes(&mut ed_seed).ok()?;
-    let pk = ed25519_public_key(&ed_seed);
-    let cert_der = build_self_signed_ed25519_cert(&ed_seed, &pk);
-    *guard = Some(ServerIdentity {
-        ed_seed,
-        cert_der: cert_der.clone(),
-    });
-    Some((ed_seed, cert_der))
+    let mut key = [0u8; 32];
+    for _ in 0..4 {
+        csprng::fill_bytes(&mut key).ok()?;
+        if let Some(cert_der) = scheme.certificate(&key) {
+            let hash = sha256(&cert_der);
+            let fingerprint: alloc::string::String = hash.iter().map(|b| alloc::format!("{b:02x}")).collect();
+            crate::klog!(crate::log::LogLevel::Info, "tls",
+                "Certificate SHA-256 (scheme 0x{:04x}): {}", scheme.code(), fingerprint);
+            *guard = Some(ServerIdentity { key, cert_der: cert_der.clone() });
+            return Some((key, cert_der));
+        }
+    }
+    csprng::zeroize_bytes(&mut key);
+    None
 }
+
 
 pub struct TlsServerConn {
     sock: usize,
@@ -1005,7 +1064,7 @@ fn hs_msg(msg_type: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn parse_client_hello_body(body: &[u8]) -> Option<(&[u8], [u8; 32])> {
+fn parse_client_hello_body(body: &[u8]) -> Option<(&[u8], [u8; 32], SignatureScheme)> {
     if body.len() < 39 {
         return None;
     }
@@ -1044,6 +1103,8 @@ fn parse_client_hello_body(body: &[u8]) -> Option<(&[u8], [u8; 32])> {
     let exts = &body[off..off + ext_total];
 
     let mut supports_tls13 = false;
+    let mut signature_algs = None;
+    let mut certificate_algs = None;
     let mut client_x25519: Option<[u8; 32]> = None;
     let mut eoff = 0usize;
     while eoff < exts.len() {
@@ -1064,6 +1125,16 @@ fn parse_client_hello_body(body: &[u8]) -> Option<(&[u8], [u8; 32])> {
                 supports_tls13 = edata[1..1 + vlen]
                     .chunks_exact(2)
                     .any(|v| v == [0x03, 0x04]);
+            }
+        } else if etype == 0x000d || etype == 0x0032 {
+            let length = u16::from_be_bytes(edata.get(..2)?.try_into().ok()?) as usize;
+            if length < 2 || length % 2 != 0 || length + 2 != edata.len() {
+                return None;
+            }
+            if etype == 0x000d {
+                signature_algs = Some(&edata[2..]);
+            } else {
+                certificate_algs = Some(&edata[2..]);
             }
         } else if etype == 0x0033 && edata.len() >= 2 {
             // key_share
@@ -1093,7 +1164,16 @@ fn parse_client_hello_body(body: &[u8]) -> Option<(&[u8], [u8; 32])> {
     if !supports_tls13 {
         return None;
     }
-    Some((legacy_sid, client_pk))
+    let signature_algs = signature_algs?;
+    let certificate_algs = certificate_algs.unwrap_or(signature_algs);
+    let scheme = [SignatureScheme::Ed25519, SignatureScheme::EcdsaP256]
+        .into_iter()
+        .find(|scheme| {
+            let code = scheme.code().to_be_bytes();
+            signature_algs.chunks_exact(2).any(|s| s == code)
+                && certificate_algs.chunks_exact(2).any(|s| s == code)
+        })?;
+    Some((legacy_sid, client_pk, scheme))
 }
 
 impl TlsServerConn {
@@ -1111,7 +1191,7 @@ impl TlsServerConn {
             return None;
         }
         let ch_msg = &ch_record[..4 + ch_len];
-        let (legacy_sid, client_pk) = parse_client_hello_body(&ch_msg[4..])?;
+        let (legacy_sid, client_pk, scheme) = parse_client_hello_body(&ch_msg[4..])?;
 
         // Ephemeral server X25519 key pair + shared secret (RFC 7748 all-zero check)
         let mut srv_x_sk = [0u8; 32];
@@ -1188,7 +1268,7 @@ impl TlsServerConn {
         transcript.update(&ee_msg);
 
         // 2. Certificate
-        let Some((mut ed_seed, cert_der)) = ensure_server_identity() else {
+        let Some((mut signing_key, cert_der)) = ensure_server_identity(scheme) else {
             csprng::zeroize_bytes(&mut handshake_secret);
             csprng::zeroize_bytes(&mut client_hs_secret);
             csprng::zeroize_bytes(&mut server_hs_secret);
@@ -1214,16 +1294,17 @@ impl TlsServerConn {
         transcript.update(&cert_msg);
         let th_cert = transcript.clone().finalize();
 
-        // 3. CertificateVerify (Ed25519)
+        // 3. CertificateVerify
         let mut cv_input = Vec::with_capacity(64 + 34 + 32);
         cv_input.resize(64, 0x20);
         cv_input.extend_from_slice(b"TLS 1.3, server CertificateVerify\x00");
         cv_input.extend_from_slice(&th_cert);
-        let sig = ed25519_sign(&ed_seed, &cv_input);
-        csprng::zeroize_bytes(&mut ed_seed);
-        let mut cv_body = Vec::with_capacity(4 + 64);
-        cv_body.extend_from_slice(&TLS_SIG_ED25519.to_be_bytes());
-        cv_body.extend_from_slice(&(64u16).to_be_bytes());
+        let sig = scheme.sign(&signing_key, &cv_input);
+        csprng::zeroize_bytes(&mut signing_key);
+        let sig = sig?;
+        let mut cv_body = Vec::with_capacity(4 + sig.len());
+        cv_body.extend_from_slice(&scheme.code().to_be_bytes());
+        cv_body.extend_from_slice(&(sig.len() as u16).to_be_bytes());
         cv_body.extend_from_slice(&sig);
         let cv_msg = hs_msg(0x0f, &cv_body);
         transcript.update(&cv_msg);

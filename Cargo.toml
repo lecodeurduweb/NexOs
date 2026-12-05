@@ -17,6 +17,9 @@ board-qemu-virt = []
 board-rpi4 = []
 ai-arena-memory-stress = []
 
+[dependencies]
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa"] }
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

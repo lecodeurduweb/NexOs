@@ -15,7 +15,7 @@ Paramètres par défaut de `./run.sh` :
 
 ### Premier accès sous QEMU
 
-La console affiche l’invite `nexos#` et, sur un volume neuf, un jeton de configuration à usage unique. Ouvrir `https://127.0.0.1:18443/`, vérifier l’identité du serveur à partir de la console et saisir le jeton avec un nouveau mot de passe. Les ports redirigés par défaut écoutent uniquement sur l’hôte local.
+La console affiche l’invite `nexos#` et, sur un volume neuf, un jeton de configuration à usage unique. Ouvrir `https://127.0.0.1:18443/`, comparer l’empreinte SHA-256 du certificat à celle affichée sur l’UART à la première connexion TLS et saisir le jeton avec un nouveau mot de passe. Les ports redirigés par défaut écoutent uniquement sur l’hôte local.
 
 ## 2. Raspberry Pi 4 Model B
 
@@ -33,6 +33,6 @@ Le vérificateur contrôle le partitionnement, les tables FAT et la correspondan
 
 Pour un essai matériel après ces contrôles, choisir **Utiliser une image personnalisée** dans Raspberry Pi Imager, sélectionner le fichier `.img`, puis vérifier la capacité et l’identité de la microSD de test. L’écriture efface le support sélectionné. Attendre la fin de la vérification d’Imager, éjecter la carte et l’insérer dans le Pi hors tension.
 
-Brancher Ethernet sur un réseau de test et connecter un adaptateur UART **3,3 V** en 115200 8N1 avec masse commune et TX/RX croisés. Mettre le Pi sous tension, capturer le journal série et relever l’adresse réseau et le jeton de configuration. Ouvrir `https://<adresse-ip>/control/` après avoir vérifié l’identité TLS du serveur. Le tableau de bord embarqué est aussi disponible à la racine. Après création du compte, vérifier la persistance par redémarrage. Suivre la matrice de l’[essai matériel](HARDWARE_TEST.md) pour valider EEPROM, mémoire, UART, stockage et Ethernet. Le démarrage physique reste à confirmer.
+Brancher Ethernet sur un réseau de test et connecter un adaptateur UART **3,3 V** en 115200 8N1 avec masse commune et TX/RX croisés. Mettre le Pi sous tension, capturer le journal série et relever l’adresse réseau et le jeton de configuration. Ouvrir `https://<adresse-ip>/control/` et comparer l’empreinte SHA-256 du certificat à celle affichée sur l’UART. Le certificat auto-signé est renouvelé au redémarrage. Le tableau de bord embarqué est aussi disponible à la racine. Après création du compte, vérifier la persistance par redémarrage. Suivre la matrice de l’[essai matériel](HARDWARE_TEST.md) pour valider EEPROM, mémoire, UART, stockage et Ethernet. Le démarrage physique reste à confirmer.
 
 Un modèle NXM compatible peut être copié à la racine de la partition FAT32 sous le nom `MODEL.NXM`. Vérifier le fichier avec `python3 scripts/convert_to_nxm.py --verify /chemin/vers/MODEL.NXM` avant la copie. Confirmer le chargement à la console avec `ai status`, puis vérifier une inférence avec le modèle choisi. Voir le [guide AI Core](AI_CORE_USAGE.md).

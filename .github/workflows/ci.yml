@@ -57,6 +57,7 @@ jobs:
             binutils-aarch64-linux-gnu \
             qemu-system-arm \
             iproute2 \
+            openssl \
             python3
           mkdir -p logs
           { rustc --version || true
