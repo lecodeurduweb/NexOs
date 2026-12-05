@@ -1057,6 +1057,27 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
             }
             app_request(verb, path, query, body_bytes)
         }
+        (verb, "/api/v1/apps/search") => {
+            use crate::network::web_search::{search, SearchError};
+            if verb != "POST" {
+                return app_error("405 Method Not Allowed", "method_not_allowed");
+            }
+            if security::authorize(&session, PERM_AI_ADMIN, "web_app_search").is_err() {
+                return app_error("403 Forbidden", "permission_denied");
+            }
+            let Some(query) = query_param(body_str, "q") else {
+                return app_error("400 Bad Request", "invalid_web_query");
+            };
+            match search(&query) {
+                Ok(results) => http_response("200 OK", "application/json", None, results.as_bytes()),
+                Err(SearchError::Query) => app_error("400 Bad Request", "invalid_web_query"),
+                Err(SearchError::Pin) => app_error("503 Service Unavailable", "github_pin_required"),
+                Err(SearchError::Connection) => app_error("502 Bad Gateway", "github_unreachable"),
+                Err(SearchError::Tls) => app_error("502 Bad Gateway", "github_tls_failed"),
+                Err(SearchError::Response) => app_error("502 Bad Gateway", "github_response_invalid"),
+                Err(SearchError::RateLimit) => app_error("429 Too Many Requests", "github_rate_limited"),
+            }
+        }
         (verb, "/api/v1/onboarding" | "/api/v1/onboarding/question") => {
             if security::authorize(&session, PERM_AI_ADMIN, "web_onboarding").is_err() {
                 return http_response("403 Forbidden", "application/json", None,

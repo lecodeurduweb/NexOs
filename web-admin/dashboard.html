@@ -175,6 +175,15 @@ summary {cursor:pointer}
         <h2>Assistant IA</h2>
         <button type="button" data-go="apps">Installer une application</button>
       </div>
+      <details>
+        <summary>Rechercher une application sur GitHub</summary>
+        <form class="row app-picker" id="app-search-form">
+          <label>Mots-clés publics <input id="app-search" required maxlength="80" placeholder="Ex. jsmn"></label>
+          <button type="submit" class="btn-acc">Chercher</button>
+        </form>
+        <p id="app-search-status" role="status"></p>
+        <ul id="app-search-results"></ul>
+      </details>
       <details><summary>Modèle et diagnostics</summary><div class="row">
         <input id="ai-mpath" value="/disk/MODEL.NXM" style="min-width:200px">
         <button class="btn-acc" onclick="aiLoad()">Charger</button>
@@ -483,6 +492,44 @@ async function appAction(path,body,success){
     await loadApps();
   }catch(error){el('app-status').textContent=error.message;}
 }
+el('app-search-form').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const button=event.currentTarget.querySelector('button');
+  if(button.disabled)return;
+  button.disabled=true;
+  const status=el('app-search-status');
+  const results=el('app-search-results');
+  status.textContent='Recherche depuis NexOS…';
+  results.replaceChildren();
+  try{
+    const query=el('app-search').value.trim();
+    const response=await api('/api/v1/apps/search',{method:'POST',body:new URLSearchParams({q:query})});
+    const data=await response.json();
+    if(!response.ok){
+      const messages={
+        github_pin_required:'Configure le fichier GITHUB.PIN sur le disque du Pi.',
+        github_tls_failed:'La clé HTTPS de GitHub n’a pas pu être vérifiée.',
+        github_rate_limited:'GitHub limite les recherches. Réessaie plus tard.',
+        invalid_web_query:'Saisis un nom de projet ou des mots-clés simples.',
+        permission_denied:'La recherche est réservée à l’administrateur.'
+      };
+      throw new Error(messages[data.error]||'GitHub est indisponible depuis NexOS.');
+    }
+    for(const result of data.results){
+      const item=document.createElement('li');
+      const link=document.createElement('a');
+      link.textContent=result.name;
+      link.href=result.url;
+      link.target='_blank';
+      link.rel='noreferrer';
+      item.append(link);
+      if(result.description)item.append(document.createTextNode(' — '+result.description));
+      results.append(item);
+    }
+    status.textContent=data.results.length?'Vérifie les sources et la compatibilité avec NexOS avant de compiler.':'Aucun dépôt trouvé.';
+  }catch(error){status.textContent=error.message;}
+  finally{button.disabled=false;}
+});
 el('app-install').addEventListener('submit',async event=>{
   event.preventDefault();
   const file=el('app-file').files[0];

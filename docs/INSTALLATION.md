@@ -118,3 +118,29 @@ appels système de sortie série, d’attente, de durée d’activité et de fin
 processus. Il ne dispose pas des appels de modification du disque, de
 l’alimentation ou du réseau. Les applications réseau et les programmes plus
 gros demandent un format et une politique d’accès adaptés.
+
+## 6. Recherche GitHub depuis le Pi
+
+La recherche publique de dépôts s’effectue dans **Assistant IA**. NexOS
+envoie uniquement les mots-clés saisis à `api.github.com`, via un client
+HTTPS embarqué qui vérifie la clé du serveur et sa signature. Les
+conversations et identifiants NexOS restent sur le réseau local.
+
+NexOS utilise une empreinte de clé publique SHA-256 fournie par
+l’administrateur. Depuis une machine de confiance ayant un accès direct à
+GitHub et ses autorités de certification à jour, préparer l’empreinte :
+
+```bash
+set -o pipefail
+openssl s_client -connect api.github.com:443 -servername api.github.com \
+  -verify_hostname api.github.com -verify_return_error </dev/null |
+openssl x509 -pubkey -noout |
+openssl pkey -pubin -outform DER |
+openssl dgst -sha256 -r | cut -d' ' -f1 > GITHUB.PIN
+```
+
+Vérifier que le certificat obtenu vient de GitHub et de sa chaîne publique,
+puis copier `GITHUB.PIN` à la racine FAT32 de la microSD. Si GitHub change
+de clé, vérifier à nouveau son identité avant de remplacer l’empreinte.
+La console affiche les dépôts utiles à examiner pour une installation
+locale. L’installation d’un paquet `.NAP` reste une action de l’administrateur.

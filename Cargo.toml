@@ -25,3 +25,13 @@ panic = "abort"
 opt-level = 2
 lto = true
 codegen-units = 1
+
+[dependencies]
+embedded-io = "0.7"
+embedded-tls = { version = "0.19", default-features = false, features = ["alloc"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+rand_chacha = { version = "0.3", default-features = false }
+rand_core = { version = "0.6", default-features = false }
+rsa = { version = "0.9", default-features = false, features = ["sha2"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+x509-cert = { version = "0.2", default-features = false }

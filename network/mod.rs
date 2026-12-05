@@ -9,6 +9,7 @@ pub mod ipv4;
 pub mod ipv6;
 pub mod tcp;
 pub mod tls;
+pub mod web_search;
 pub mod udp;
 
 use alloc::boxed::Box;
@@ -766,6 +767,14 @@ pub fn netstat_summary() -> String {
 }
 
 // --- TCP Server/Client API (used by Stage 11 & Stage 13 HTTP Admin) ---
+
+pub fn tcp_connect(remote: Ipv4Addr, port: u16) -> Option<usize> {
+    let mut guard = NET_STACK.lock();
+    let stack = guard.as_mut()?;
+    let (id, syn) = stack.tcp.connect(remote, port, timer::uptime_ms())?;
+    stack.send_tcp_segments(alloc::vec![syn]);
+    Some(id)
+}
 
 pub fn tcp_listen(port: u16) -> Option<usize> {
     tcp_listen_mode(port, false)

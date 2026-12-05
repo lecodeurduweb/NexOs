@@ -192,6 +192,14 @@ def main():
         code, body = https_req(onboarding, method="POST", headers=bearer)
         assert code == 200 and json.loads(body)["complete"] is True
 
+        search_url = f"{sbase}/api/v1/apps/search"
+        code, _ = https_req(search_url, method="POST", headers=basic_auth("view1", view_pw), data=b"q=jsmn")
+        assert code == 403
+        code, body = https_req(search_url, method="POST", headers=bearer, data=b"q=jsmn%26token")
+        assert code == 400 and json.loads(body)["error"] == "invalid_web_query"
+        code, body = https_req(search_url, method="POST", headers=bearer, data=b"q=jsmn")
+        assert code == 503 and json.loads(body)["error"] == "github_pin_required"
+
         apps_url = f"{sbase}/api/v1/apps"
         code, _ = https_req(apps_url + "/install?name=APP.NAP", method="POST",
                             headers=basic_auth("view1", view_pw), data=package)
