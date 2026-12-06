@@ -211,7 +211,18 @@ export default function App() {
         </div>}
         {tab==='services' && <Table columns={['Service','State','PID','Restarts']} rows={services.map(s=>[s.name,s.state,s.pid ?? '—',s.restarts])} actions={services.map(s=><><button onClick={()=>serviceAction('restart',s.name)}>Restart</button><button onClick={()=>serviceAction('stop',s.name)}>Stop</button></>)}/>}
         {tab==='processes' && <Table columns={['PID','Name','State','EL','CPU','Priority']} rows={tasks.map(t=>[t.id,t.name,t.state,t.el,t.cpu,t.prio])}/>}
-        {tab==='network' && <pre>{network ? JSON.stringify(network,null,2):'Loading...'}</pre>}
+        {tab==='network' && <>
+          <h2>Wi-Fi Hotspot</h2>
+          {network?.wifi_hotspot && <dl>
+            <dt>Radio</dt>
+            <dd>{network.wifi_hotspot.state === 'driver_unavailable'
+              ? 'Controller described by firmware. Radio driver unavailable.'
+              : 'No supported controller described by firmware.'}</dd>
+            <dt>Configured SSID</dt><dd>{network.wifi_hotspot.configured_ssid}</dd>
+            <dt>Configured address</dt><dd>{network.wifi_hotspot.configured_ip}</dd>
+          </dl>}
+          <pre>{network ? JSON.stringify(network,null,2):'Loading...'}</pre>
+        </>}
         {tab==='storage' && <pre>{storage ? JSON.stringify(storage,null,2):'Loading...'}</pre>}
         {tab==='security' && <>
           <h2>Users</h2>

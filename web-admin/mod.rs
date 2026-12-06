@@ -868,8 +868,14 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
         }
         ("GET", "/api/v1/network") => {
             let ns = network::stats();
+            let controller = crate::drivers::dtb::cached().and_then(|dtb| dtb.wifi_sdio);
+            let hotspot = if controller.is_some() {
+                "driver_unavailable"
+            } else {
+                "controller_not_described"
+            };
             let body = format!(
-                "{{\"initialized\":{},\"mac\":\"{}\",\"ip\":\"{}\",\"ipv6\":\"{}\",\"mask\":\"{}\",\"gateway\":\"{}\",\"dns\":\"{}\",\"config_source\":\"{:?}\",\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{}}}\n",
+                "{{\"initialized\":{},\"mac\":\"{}\",\"ip\":\"{}\",\"ipv6\":\"{}\",\"mask\":\"{}\",\"gateway\":\"{}\",\"dns\":\"{}\",\"config_source\":\"{:?}\",\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"wifi_hotspot\":{{\"state\":\"{}\",\"configured_ssid\":\"{}\",\"configured_ip\":\"{}.{}.{}.{}\"}}}}\n",
                 ns.initialized,
                 ns.mac,
                 ns.ip,
@@ -881,7 +887,13 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
                 ns.rx_packets,
                 ns.tx_packets,
                 ns.rx_bytes,
-                ns.tx_bytes
+                ns.tx_bytes,
+                hotspot,
+                network::hotspot::SSID,
+                network::hotspot::ADDRESS[0],
+                network::hotspot::ADDRESS[1],
+                network::hotspot::ADDRESS[2],
+                network::hotspot::ADDRESS[3]
             );
             http_response("200 OK", "application/json", None, body.as_bytes())
         }

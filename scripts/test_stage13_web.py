@@ -306,6 +306,11 @@ def main():
 
         code, body = https_req(f"{sbase}/api/v1/network", headers=bearer)
         assert code == 200
+        assert json.loads(body)["wifi_hotspot"] == {
+            "state": "controller_not_described",
+            "configured_ssid": "NexOS-Setup",
+            "configured_ip": "192.168.50.1",
+        }
         net_v1 = json.loads(body)
         assert net_v1["ip"] == "10.0.2.15" and net_v1["ipv6"].startswith("fe80:")
 

@@ -4,6 +4,7 @@ pub mod arp;
 pub mod dhcp;
 pub mod dns;
 pub mod eth;
+pub mod hotspot;
 pub mod icmp;
 pub mod ipv4;
 pub mod ipv6;
