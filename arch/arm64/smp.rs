@@ -100,6 +100,20 @@ pub fn psci_call(use_hvc: bool, func_id: u64, arg0: u64, arg1: u64, arg2: u64) -
     ret
 }
 
+pub fn system_off_available() -> bool {
+    #[cfg(feature = "board-rpi4")]
+    return crate::arch::mmu::is_pm_wdog_mapped();
+    #[cfg(feature = "board-qemu-virt")]
+    return true;
+}
+
+pub fn system_off() -> ! {
+    #[cfg(feature = "board-rpi4")]
+    crate::services::bcm2711_hw_watchdog::halt_via_firmware();
+    #[cfg(feature = "board-qemu-virt")]
+    psci_system_off();
+}
+
 /// Power off system via PSCI `SYSTEM_OFF` (falls back to WFE halt).
 pub fn psci_system_off() -> ! {
     let hvc = PSCI_USE_HVC.load(Ordering::Acquire);

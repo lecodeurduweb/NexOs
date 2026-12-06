@@ -26,6 +26,7 @@ pub const PERM_MANAGE_SERVICES: u32 = 1 << 1;
 pub const PERM_WRITE_VFS: u32 = 1 << 2;
 pub const PERM_NET_ADMIN: u32 = 1 << 3;
 pub const PERM_AI_ADMIN: u32 = 1 << 4;
+pub const PERM_POWER_OFF: u32 = 1 << 5;
 
 const USERS_DB_PATH: &str = "/disk/NEXUSERS.DB";
 const USERS_DB_MAGIC: &[u8; 4] = b"NXUS";
@@ -49,6 +50,7 @@ impl Role {
                     | PERM_WRITE_VFS
                     | PERM_NET_ADMIN
                     | PERM_AI_ADMIN
+                    | PERM_POWER_OFF
             }
             Role::Operator => PERM_READ_METRICS | PERM_MANAGE_SERVICES,
             Role::Viewer => PERM_READ_METRICS,

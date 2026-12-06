@@ -38,6 +38,12 @@ Brancher Ethernet sur un réseau de test et connecter un adaptateur UART **3,3 V
 Un modèle NXM compatible peut être copié à la racine de la partition FAT32 sous le nom `MODEL.NXM`. Vérifier le fichier avec `python3 scripts/convert_to_nxm.py --verify /chemin/vers/MODEL.NXM` avant la copie. Confirmer le chargement à la console avec `ai status`, puis vérifier une inférence avec le modèle choisi. Voir le [guide AI Core](AI_CORE_USAGE.md).
 
 
+### Arrêt depuis NexOS Control
+
+Ouvrir NexOS Control en HTTPS et se connecter avec le compte administrateur. Choisir **Shut down NexOS** et confirmer. Le noyau synchronise le volume monté avant d’accepter la demande. Sur QEMU, l’arrêt utilise PSCI. Sur le Pi 4, le watchdog demande au firmware d’entrer en mode arrêt par la partition spéciale 63. Cette séquence logicielle n’interrompt pas l’alimentation externe du Pi. Vérifier l’arrêt sur la carte avant de retirer la microSD.
+
+La section Network présente le lien filaire séparément de l’adresse IP. La découverte SDIO ne permet pas encore de rejoindre le point d’accès d’un téléphone ou de créer un réseau de secours. [État de l’intégration Wi-Fi](WIFI_HOTSPOT.md)
+
 ### Carte destinée à Qwen2.5-0.5B-Instruct
 
 Le fichier NXM Q8_0 validé mesure 557 883 516 octets. Générer une image de 640 Mio pour disposer de l’espace nécessaire, puis copier le modèle vérifié sur l’image avant de la flasher. La procédure utilise `mtools` et laisse le modèle sous le nom attendu par l’auto-chargement.

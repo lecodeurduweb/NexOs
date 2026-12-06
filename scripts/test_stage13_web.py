@@ -312,6 +312,7 @@ def main():
             "configured_ip": "192.168.50.1",
         }
         net_v1 = json.loads(body)
+        assert net_v1["link_up"] is True
         assert net_v1["ip"] == "10.0.2.15" and net_v1["ipv6"].startswith("fe80:")
 
         # 8. /api/v1/storage & /api/v1/files CRUD + NEXUSERS.DB persistence check
@@ -646,6 +647,23 @@ def main():
         reboot_memory = json.loads(body)["memory"]
         assert isinstance(reboot_memory, list)
         print("[11] Cold-reboot /disk/NEXUSERS.DB persistence + locked setup + TLS 1.3 login VERIFIED!")
+
+        path = "/api/v1/system/shutdown"
+        assert https_req(TLS_BASE + path, method="POST")[0] == 401
+        assert https_req(TLS_BASE + path, headers=reboot_bearer)[0] == 405
+        assert http_req(BASE + path, method="POST", headers=reboot_bearer)[0] == 403
+        assert https_req(TLS_BASE + path, method="POST", headers=basic_auth("rootadm", admin_pw))[0] == 403
+        code, viewer_login = https_req(
+            TLS_BASE + "/api/login", method="POST", headers=basic_auth("view1", view_pw),
+        )
+        assert code == 200
+        viewer = {"Authorization": f"Bearer {json.loads(viewer_login)['token']}"}
+        assert https_req(TLS_BASE + path, method="POST", headers=viewer)[0] == 403
+        assert proc2.poll() is None
+        code, body = https_req(TLS_BASE + path, method="POST", headers=reboot_bearer)
+        assert code == 202 and json.loads(body)["status"] == "shutdown_accepted"
+        assert proc2.wait(timeout=10) == 0, "QEMU failed to power off"
+        print("[12] RBAC, TLS, shutdown acknowledgment and clean QEMU exit verified")
         print("\nALL STAGE 13-14 ZERO-DEFAULT-PASSWORD + TLS 1.3 + AI + RBAC + PERSISTENCE TESTS PASSED!")
     finally:
         proc2.terminate()

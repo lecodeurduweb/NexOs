@@ -7,6 +7,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch::smp;
 use crate::arch::timer;
@@ -19,13 +20,15 @@ use crate::network::{self, tcp::TcpState, tls::TlsServerConn};
 use crate::scheduler;
 use crate::security::{
     self, AuthSession, Role, SecurityError, PERM_AI_ADMIN, PERM_MANAGE_SERVICES,
-    PERM_READ_METRICS, PERM_WRITE_VFS,
+    PERM_POWER_OFF, PERM_READ_METRICS, PERM_WRITE_VFS,
 };
 use crate::services::{self, RestartPolicy};
 
 // Déclaration du module dashboard pour l'accès à DASHBOARD_HTML
 mod dashboard;
 use dashboard::DASHBOARD_HTML;
+
+static SHUTDOWN_PENDING: AtomicBool = AtomicBool::new(false);
 
 pub fn start() {
     if let Err(e) = services::register_daemon(
@@ -281,6 +284,10 @@ fn handle_https_connection(sock: usize) {
         scheduler::sleep_ms(if resp.len() > 4096 { 40 } else { 15 });
     }
     tls.close();
+    if SHUTDOWN_PENDING.swap(false, Ordering::AcqRel) {
+        scheduler::sleep_ms(250);
+        smp::system_off();
+    }
 }
 
 fn process_raw_http(buf: &[u8], hdr_end: Option<usize>, is_tls: bool) -> Vec<u8> {
@@ -607,6 +614,29 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
     }
 
     match (method, path) {
+        ("POST", "/api/v1/system/shutdown") => {
+            if !is_tls || !auth_header.is_some_and(|header| header.starts_with("Bearer ")) {
+                return http_response("403 Forbidden", "application/json", None,
+                    b"{\"error\":\"https_bearer_required\"}\n");
+            }
+            if security::authorize(&session, PERM_POWER_OFF, "web_shutdown").is_err() {
+                return http_response("403 Forbidden", "application/json", None,
+                    b"{\"error\":\"permission_denied\"}\n");
+            }
+            if !smp::system_off_available() {
+                return http_response("503 Service Unavailable", "application/json", None,
+                    b"{\"error\":\"shutdown_unavailable\"}\n");
+            }
+            if vfs::sync().is_err() {
+                return http_response("503 Service Unavailable", "application/json", None,
+                    b"{\"error\":\"storage_sync_failed\"}\n");
+            }
+            klog!(LogLevel::Info, "power", "Shutdown accepted for user={}", session.username);
+            SHUTDOWN_PENDING.store(true, Ordering::Release);
+            http_response("202 Accepted", "application/json", Some("Cache-Control: no-store\r\n"),
+                b"{\"status\":\"shutdown_accepted\"}\n")
+        }
+
         // --------------------------------------------------------------------
         // Legacy / Stage 13 Endpoints (restored; backward compatible)
         // --------------------------------------------------------------------
@@ -868,6 +898,11 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
         }
         ("GET", "/api/v1/network") => {
             let ns = network::stats();
+            let link = match network::link_state() {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "null",
+            };
             let controller = crate::drivers::dtb::cached().and_then(|dtb| dtb.wifi_sdio);
             let hotspot = if controller.is_some() {
                 "driver_unavailable"
@@ -875,8 +910,9 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
                 "controller_not_described"
             };
             let body = format!(
-                "{{\"initialized\":{},\"mac\":\"{}\",\"ip\":\"{}\",\"ipv6\":\"{}\",\"mask\":\"{}\",\"gateway\":\"{}\",\"dns\":\"{}\",\"config_source\":\"{:?}\",\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"wifi_hotspot\":{{\"state\":\"{}\",\"configured_ssid\":\"{}\",\"configured_ip\":\"{}.{}.{}.{}\"}}}}\n",
+                "{{\"initialized\":{},\"link_up\":{},\"mac\":\"{}\",\"ip\":\"{}\",\"ipv6\":\"{}\",\"mask\":\"{}\",\"gateway\":\"{}\",\"dns\":\"{}\",\"config_source\":\"{:?}\",\"rx_packets\":{},\"tx_packets\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"wifi_hotspot\":{{\"state\":\"{}\",\"configured_ssid\":\"{}\",\"configured_ip\":\"{}.{}.{}.{}\"}}}}\n",
                 ns.initialized,
+                link,
                 ns.mac,
                 ns.ip,
                 ns.link_local_ipv6,
@@ -1321,7 +1357,7 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
                 }
             }
         }
-        (_, "/api/login" | "/api/services/restart" | "/api/v1/services/restart" | "/api/v1/services/start" | "/api/v1/services/stop" | "/api/v1/ai/load" | "/api/v1/ai/unload" | "/api/v1/ai/infer" | "/api/v1/ai/bench" | "/api/v1/ai/chat" | "/api/v1/ai/diagnose" | "/api/v1/ai/repair/request" | "/api/v1/ai/repair/approve") => {
+        (_, "/api/v1/system/shutdown" | "/api/login" | "/api/services/restart" | "/api/v1/services/restart" | "/api/v1/services/start" | "/api/v1/services/stop" | "/api/v1/ai/load" | "/api/v1/ai/unload" | "/api/v1/ai/infer" | "/api/v1/ai/bench" | "/api/v1/ai/chat" | "/api/v1/ai/diagnose" | "/api/v1/ai/repair/request" | "/api/v1/ai/repair/approve") => {
             http_response(
                 "405 Method Not Allowed",
                 "application/json",

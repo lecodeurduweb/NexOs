@@ -682,6 +682,10 @@ pub fn dns_resolve(hostname: &str, timeout_ms: u64) -> Option<Ipv4Addr> {
     None
 }
 
+pub fn link_state() -> Option<bool> {
+    NET_STACK.lock().as_ref().map(|stack| stack.dev.link_up())
+}
+
 pub fn stats() -> NetStats {
     let guard = NET_STACK.lock();
     match guard.as_ref() {

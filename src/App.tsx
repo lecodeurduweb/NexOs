@@ -37,6 +37,7 @@ export default function App() {
   const [answer, setAnswer] = useState('');
   const [conversationId, setConversationId] = useState<number>();
   const [aiPending, setAiPending] = useState(false);
+  const [powerState, setPowerState] = useState<'idle' | 'pending' | 'accepted'>('idle');
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -44,11 +45,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!auth) return;
+    if (!auth || powerState !== 'idle') return;
     refresh();
     const timer = window.setInterval(refresh, 5000);
     return () => window.clearInterval(timer);
-  }, [auth]);
+  }, [auth, powerState]);
 
   async function refresh() {
     try {
@@ -99,6 +100,24 @@ export default function App() {
     if (!r.ok) { setError((await r.json()).error || 'Setup failed'); return; }
     setSetup({needs_setup:false});
     setError('');
+  }
+
+  async function shutdown() {
+    if (!window.confirm('Shut down NexOS? You will lose access to this dashboard.')) return;
+    setPowerState('pending');
+    setError('');
+    try {
+      const response = await api('/api/v1/system/shutdown', {method: 'POST'});
+      if (!response.ok) {
+        setError((await response.json()).error || 'Shutdown rejected');
+        setPowerState('idle');
+        return;
+      }
+      setPowerState('accepted');
+    } catch {
+      setError('No shutdown confirmation received');
+      setPowerState('idle');
+    }
   }
 
   async function serviceAction(action:string, name:string) {
@@ -196,11 +215,14 @@ export default function App() {
       <aside>
         <div className="brand"><span className="mark">N</span><div><b>NexOS</b><small>ARM64 server</small></div></div>
         <nav>{tabs.map(t => <button className={tab===t?'active':''} onClick={()=>setTab(t)} key={t}>{t}</button>)}</nav>
-        <button className="signout" onClick={()=>{sessionStorage.removeItem('nexos_auth');setAuth('');setConversationId(undefined);setPrompt('');setAnswer('');}}>Sign out</button>
+        <button className="signout" onClick={()=>{sessionStorage.removeItem('nexos_auth');setAuth('');setConversationId(undefined);setPrompt('');setAnswer('');setPowerState('idle');}}>Sign out</button>
       </aside>
       <section>
         <header><div><small>Board</small><b>{system?.board || 'NexOS'}</b></div><div className="live"><i /> Live telemetry</div></header>
         {error && <div className="error">{error}</div>}
+        {powerState === 'accepted' && <p role="status">Shutdown accepted. Check the device before removing power.</p>}
+        {system?.auth_role === 'admin' && window.location.protocol === 'https:' &&
+          <button type="button" disabled={powerState !== 'idle'} onClick={shutdown}>Shut down NexOS</button>}
         {tab==='overview' && <div className="grid">
           <Metric label="RAM free" value={system ? `${system.ram_free_mib} MiB` : '—'} detail={system ? `${system.ram_total_mib} MiB total` : ''}/>
           <Metric label="Tasks" value={system?.tasks_total ?? '—'} detail={`${system?.ctx_switches ?? 0} context switches`}/>
@@ -212,6 +234,9 @@ export default function App() {
         {tab==='services' && <Table columns={['Service','State','PID','Restarts']} rows={services.map(s=>[s.name,s.state,s.pid ?? '—',s.restarts])} actions={services.map(s=><><button onClick={()=>serviceAction('restart',s.name)}>Restart</button><button onClick={()=>serviceAction('stop',s.name)}>Stop</button></>)}/>}
         {tab==='processes' && <Table columns={['PID','Name','State','EL','CPU','Priority']} rows={tasks.map(t=>[t.id,t.name,t.state,t.el,t.cpu,t.prio])}/>}
         {tab==='network' && <>
+          <h2>Network link</h2>
+          <p>{network?.link_up === true ? 'Wired link connected' : network?.link_up === false
+            ? 'Wired link disconnected' : 'Wired link unavailable'}</p>
           <h2>Wi-Fi Hotspot</h2>
           {network?.wifi_hotspot && <dl>
             <dt>Radio</dt>

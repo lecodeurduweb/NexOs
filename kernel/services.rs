@@ -435,6 +435,9 @@ fn watchdog_worker(_: usize) -> ! {
 pub mod bcm2711_hw_watchdog {
     const BCM2711_PM_BASE: usize = 0xFE10_0000;
     const PM_RSTC: usize = 0x1C;
+    const PM_RSTS: usize = 0x20;
+    const BOOT_PARTITION_MASK: u32 = 0x555;
+    static RESET_PENDING: crate::sync::SpinLock<bool> = crate::sync::SpinLock::new(false);
     const PM_WDOG: usize = 0x24;
     const PM_PASSWORD: u32 = 0x5A00_0000;
 
@@ -442,6 +445,13 @@ pub mod bcm2711_hw_watchdog {
         if !crate::arch::mmu::is_pm_wdog_mapped() {
             return;
         }
+        let pending = RESET_PENDING.lock();
+        if !*pending {
+            arm_reset_watchdog(timeout_ticks);
+        }
+    }
+
+    fn arm_reset_watchdog(timeout_ticks: u32) {
         unsafe {
             core::ptr::write_volatile(
                 (BCM2711_PM_BASE + PM_WDOG) as *mut u32,
@@ -456,8 +466,25 @@ pub mod bcm2711_hw_watchdog {
     }
 
     pub fn trigger_immediate_reset() -> ! {
+        reset_to_firmware(false)
+    }
+
+    pub fn halt_via_firmware() -> ! {
+        reset_to_firmware(true)
+    }
+
+    fn reset_to_firmware(halt: bool) -> ! {
         if crate::arch::mmu::is_pm_wdog_mapped() {
-            kick(10);
+            let mut pending = RESET_PENDING.lock();
+            *pending = true;
+            // Partition 63 is the firmware's halt request, encoded in even bits.
+            unsafe {
+                let rsts = (BCM2711_PM_BASE + PM_RSTS) as *mut u32;
+                let preserved = core::ptr::read_volatile(rsts) & 0x00ff_ffff & !BOOT_PARTITION_MASK;
+                let partition = if halt { BOOT_PARTITION_MASK } else { 0 };
+                core::ptr::write_volatile(rsts, PM_PASSWORD | preserved | partition);
+            }
+            arm_reset_watchdog(10);
         }
         crate::arch::halt_forever()
     }

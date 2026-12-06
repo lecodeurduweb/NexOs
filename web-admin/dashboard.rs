@@ -38,6 +38,8 @@ pre{background:#090d12;border:1px solid var(--bd);border-radius:6px;padding:10px
     <div class="row hide" id="hdr-ctrls">
       <span class="tag" id="hdr-user">-</span>
       <button onclick="refreshAll()">Refresh</button>
+      <button id="power-off" class="btn-bad hide" onclick="shutdownNexos()">Shut down NexOS</button>
+      <span id="power-message" role="status"></span>
       <button onclick="logout()">Sign Out</button>
     </div>
   </div>
@@ -143,9 +145,28 @@ function showTab(t,btn){
   ['svc','tasks','vfs','net','ai','users','logs'].forEach(id=>document.getElementById('tab-'+id).classList.toggle('hide',id!==t));
   refreshAll();
 }
+let powerPending=false;
+async function shutdownNexos(){
+  if(powerPending || !window.confirm('Shut down NexOS? You will lose access to this dashboard.'))return;
+  powerPending=true;
+  const button=document.getElementById('power-off');
+  const message=document.getElementById('power-message');
+  button.disabled=true;
+  message.textContent='';
+  try{
+    const response=await api('/api/v1/system/shutdown',{method:'POST'});
+    if(!response.ok)throw new Error('Shutdown rejected');
+    message.textContent='Shutdown accepted. Check the device before removing power.';
+  }catch(error){
+    message.textContent=error.message==='Shutdown rejected'?'Shutdown rejected':'No shutdown confirmation received';
+    button.disabled=false;
+    powerPending=false;
+  }
+}
 async function refreshAll(){
-  if(!S.getItem('nx_tok'))return;
+  if(!S.getItem('nx_tok')||powerPending)return;
   const sys=await(await api('/api/v1/system')).json();
+  document.getElementById('power-off').classList.toggle('hide',!sys.tls||sys.auth_role!=='admin');
   document.getElementById('hdr-sub').textContent=sys.board+' | '+sys.dtb_model+(sys.tls?' | TLS 1.3':' | HTTP');
   document.getElementById('kpis').innerHTML=[
     ['Uptime',Math.floor(sys.uptime_ms/1000)+' s'],
