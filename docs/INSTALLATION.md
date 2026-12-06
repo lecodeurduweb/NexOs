@@ -42,7 +42,7 @@ Un modèle NXM compatible peut être copié à la racine de la partition FAT32 s
 
 Ouvrir NexOS Control en HTTPS et se connecter avec le compte administrateur. Choisir **Shut down NexOS** et confirmer. Le noyau synchronise le volume monté avant d’accepter la demande. Sur QEMU, l’arrêt utilise PSCI. Sur le Pi 4, le watchdog demande au firmware d’entrer en mode arrêt par la partition spéciale 63. Cette séquence logicielle n’interrompt pas l’alimentation externe du Pi. Vérifier l’arrêt sur la carte avant de retirer la microSD.
 
-La section Network présente le lien filaire séparément de l’adresse IP. La découverte SDIO ne permet pas encore de rejoindre le point d’accès d’un téléphone ou de créer un réseau de secours. [État de l’intégration Wi-Fi](WIFI_HOTSPOT.md)
+Brancher le câble RJ45 avant le démarrage. La section Network présente le lien filaire séparément de l’adresse IP.
 
 ### Carte destinée à Qwen2.5-0.5B-Instruct
 

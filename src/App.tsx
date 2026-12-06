@@ -237,15 +237,6 @@ export default function App() {
           <h2>Network link</h2>
           <p>{network?.link_up === true ? 'Wired link connected' : network?.link_up === false
             ? 'Wired link disconnected' : 'Wired link unavailable'}</p>
-          <h2>Wi-Fi Hotspot</h2>
-          {network?.wifi_hotspot && <dl>
-            <dt>Radio</dt>
-            <dd>{network.wifi_hotspot.state === 'driver_unavailable'
-              ? 'Controller described by firmware. Radio driver unavailable.'
-              : 'No supported controller described by firmware.'}</dd>
-            <dt>Configured SSID</dt><dd>{network.wifi_hotspot.configured_ssid}</dd>
-            <dt>Configured address</dt><dd>{network.wifi_hotspot.configured_ip}</dd>
-          </dl>}
           <pre>{network ? JSON.stringify(network,null,2):'Loading...'}</pre>
         </>}
         {tab==='storage' && <pre>{storage ? JSON.stringify(storage,null,2):'Loading...'}</pre>}

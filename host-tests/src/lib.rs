@@ -36,6 +36,3 @@ pub mod memory {
 
 #[path = "../../ai_core/format.rs"]
 pub mod nxm_format;
-
-#[path = "../../network/hotspot/mod.rs"]
-pub mod hotspot;

@@ -120,14 +120,6 @@ pub extern "C" fn kernel_entry(dtb_ptr: usize, boot_el: u64) -> ! {
                 dtb.dtb_size,
                 dtb.total_ram_bytes() / (1024 * 1024)
             );
-            if let Some(wifi) = dtb.wifi_sdio {
-                klog!(
-                    LogLevel::Info,
-                    "wifi",
-                    "Broadcom SDIO node: base={:#x} size={:#x} IRQ={:?} function={}; radio driver unavailable",
-                    wifi.base, wifi.size, wifi.irq, wifi.function
-                );
-            }
             for i in 0..dtb.mem_count {
                 let r = dtb.mem_regions[i];
                 klog!(

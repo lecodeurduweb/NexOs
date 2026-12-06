@@ -146,14 +146,6 @@ impl VirtioMmioInfo {
 }
 
 #[derive(Clone, Copy)]
-pub struct WifiSdioInfo {
-    pub base: u64,
-    pub size: u64,
-    pub irq: Option<u32>,
-    pub function: u8,
-}
-
-#[derive(Clone, Copy)]
 pub struct DeviceTreeInfo {
     pub dtb_base: u64,
     pub dtb_size: u64,
@@ -175,7 +167,6 @@ pub struct DeviceTreeInfo {
     pub genet_base: Option<u64>,
     pub genet_mac: Option<[u8; 6]>,
     pub emmc2_base: Option<u64>,
-    pub wifi_sdio: Option<WifiSdioInfo>,
     pub rng200_base: Option<u64>,
 }
 
@@ -202,7 +193,6 @@ impl DeviceTreeInfo {
             genet_base: None,
             genet_mac: None,
             emmc2_base: None,
-            wifi_sdio: None,
             rng200_base: None,
         }
     }
@@ -258,7 +248,6 @@ struct NodeFrame {
     range_count: usize,
     ranges: [RangeEntry; 8],
     is_reserved_mem_parent: bool,
-    sdio_host: Option<WifiSdioInfo>,
 }
 
 impl NodeFrame {
@@ -269,7 +258,6 @@ impl NodeFrame {
             range_count: 0,
             ranges: [RangeEntry::empty(); 8],
             is_reserved_mem_parent: false,
-            sdio_host: None,
         }
     }
 }
@@ -428,7 +416,7 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
     let mut node_disabled = false;
 
     let finalize_node = |info: &mut DeviceTreeInfo,
-                         stack: &mut [NodeFrame; MAX_DEPTH],
+                         stack: &[NodeFrame; MAX_DEPTH],
                          depth: usize,
                          node_name: &str,
                          dev_type: &str,
@@ -441,7 +429,7 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
                          cpu_rel: u64,
                          mac_opt: Option<[u8; 6]>,
                          disabled: bool| {
-        if !(2..=MAX_DEPTH).contains(&depth) {
+        if depth < 2 {
             return;
         }
         let parent = &stack[depth - 2];
@@ -485,33 +473,6 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
         // Ignore disabled device nodes (e.g. BCM2711 uart1..uart5 with status = "disabled")
         if disabled {
             return;
-        }
-
-        if compat_contains(compat, "brcm,bcm2835-mmc")
-            || compat_contains(compat, "brcm,bcm2835-sdhci")
-        {
-            if let Some((base, size)) =
-                read_reg_pair(0).filter(|&(base, size)| base != 0 && size != 0)
-            {
-                let irq = read_be32(irq, 0)
-                    .zip(read_be32(irq, 4))
-                    .and_then(|(kind, number)| decode_gic_irq(kind, number));
-                stack[depth - 1].sdio_host = Some(WifiSdioInfo {
-                    base,
-                    size,
-                    irq,
-                    function: 1,
-                });
-                return;
-            }
-        }
-
-        if compat_contains(compat, "brcm,bcm4329-fmac")
-            && ac == 1
-            && sc == 0
-            && read_be32(reg, 0) == Some(1)
-        {
-            info.wifi_sdio = parent.sdio_host;
         }
 
         // GIC interrupt controller
@@ -678,7 +639,7 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
                     let dtype = str::from_utf8(&dev_type_buf[..dev_type_len]).unwrap_or("");
                     finalize_node(
                         &mut info,
-                        &mut stack,
+                        &stack,
                         depth,
                         nname,
                         dtype,
@@ -706,7 +667,6 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
                         range_count: 0,
                         ranges: [RangeEntry::empty(); 8],
                         is_reserved_mem_parent: parent_is_rsv,
-                        sdio_host: None,
                     };
                 }
                 depth += 1;
@@ -732,7 +692,7 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
                     let dtype = str::from_utf8(&dev_type_buf[..dev_type_len]).unwrap_or("");
                     finalize_node(
                         &mut info,
-                        &mut stack,
+                        &stack,
                         depth,
                         nname,
                         dtype,
