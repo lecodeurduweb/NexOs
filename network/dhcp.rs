@@ -10,6 +10,7 @@ pub const DHCP_DISCOVER: u8 = 1;
 pub const DHCP_OFFER: u8 = 2;
 pub const DHCP_REQUEST: u8 = 3;
 pub const DHCP_ACK: u8 = 5;
+pub const DHCP_NAK: u8 = 6;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DhcpOffer {
@@ -95,8 +96,8 @@ fn build_base(out: &mut [u8], mac: MacAddr, xid: u32) {
     out[236..240].copy_from_slice(&DHCP_MAGIC_COOKIE);
 }
 
-pub fn parse_reply(buf: &[u8], expected_xid: u32) -> Option<DhcpOffer> {
-    if buf.len() < 240 {
+pub fn parse_reply(buf: &[u8], expected_xid: u32, expected_mac: MacAddr) -> Option<DhcpOffer> {
+    if buf.len() < 240 || buf[1] != 1 || buf[2] != 6 {
         return None;
     }
     if buf[0] != 2 {
@@ -106,16 +107,22 @@ pub fn parse_reply(buf: &[u8], expected_xid: u32) -> Option<DhcpOffer> {
     if xid != expected_xid {
         return None;
     }
+    if buf[28..34] != expected_mac.0 {
+        return None;
+    }
     if buf[236..240] != DHCP_MAGIC_COOKIE {
         return None;
     }
     let your_ip = Ipv4Addr([buf[16], buf[17], buf[18], buf[19]]);
-    let mut server_ip = Ipv4Addr([buf[20], buf[21], buf[22], buf[23]]);
+    let mut server_ip = Ipv4Addr::UNSPECIFIED;
     let mut subnet_mask = Ipv4Addr::new(255, 255, 255, 0);
     let mut router = Ipv4Addr::UNSPECIFIED;
     let mut dns_server = Ipv4Addr::UNSPECIFIED;
     let mut lease_secs = 3600u32;
     let mut msg_type = 0u8;
+    let mut has_message_type = false;
+    let mut has_server_id = false;
+    let mut ended = false;
 
     let mut off = 240;
     while off < buf.len() {
@@ -125,30 +132,46 @@ pub fn parse_reply(buf: &[u8], expected_xid: u32) -> Option<DhcpOffer> {
             continue;
         }
         if code == 255 {
+            ended = true;
             break;
         }
         if off >= buf.len() {
-            break;
+            return None;
         }
         let len = buf[off] as usize;
         off += 1;
         if off + len > buf.len() {
-            break;
+            return None;
         }
         let val = &buf[off..off + len];
         match code {
-            1 if len >= 4 => subnet_mask = Ipv4Addr([val[0], val[1], val[2], val[3]]),
-            3 if len >= 4 => router = Ipv4Addr([val[0], val[1], val[2], val[3]]),
-            6 if len >= 4 => dns_server = Ipv4Addr([val[0], val[1], val[2], val[3]]),
-            51 if len >= 4 => lease_secs = u32::from_be_bytes([val[0], val[1], val[2], val[3]]),
-            53 if len >= 1 => msg_type = val[0],
-            54 if len >= 4 => server_ip = Ipv4Addr([val[0], val[1], val[2], val[3]]),
+            1 if len == 4 => subnet_mask = Ipv4Addr([val[0], val[1], val[2], val[3]]),
+            3 if len >= 4 && len % 4 == 0 => router = Ipv4Addr([val[0], val[1], val[2], val[3]]),
+            6 if len >= 4 && len % 4 == 0 => {
+                dns_server = Ipv4Addr([val[0], val[1], val[2], val[3]])
+            }
+            51 if len == 4 => lease_secs = u32::from_be_bytes([val[0], val[1], val[2], val[3]]),
+            53 if len == 1 && !has_message_type => {
+                msg_type = val[0];
+                has_message_type = true;
+            }
+            54 if len == 4 && !has_server_id => {
+                server_ip = Ipv4Addr([val[0], val[1], val[2], val[3]]);
+                has_server_id = true;
+            }
+            1 | 3 | 6 | 51 | 53 | 54 => return None,
             _ => {}
         }
         off += len;
     }
 
-    if msg_type == 0 {
+    if !ended
+        || !has_server_id
+        || !has_message_type
+        || server_ip == Ipv4Addr::UNSPECIFIED
+        || !matches!(msg_type, DHCP_OFFER | DHCP_ACK | DHCP_NAK)
+        || (matches!(msg_type, DHCP_OFFER | DHCP_ACK) && your_ip == Ipv4Addr::UNSPECIFIED)
+    {
         return None;
     }
     Some(DhcpOffer {

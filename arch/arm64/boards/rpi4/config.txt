@@ -4,11 +4,11 @@
 # Force 64-bit AArch64 mode (loads kernel8.img at 0x80000)
 arm_64bit=1
 
-# Headless server: enable UART console on GPIO 14/15 (115200 8N1)
+# Route the PL011 console to GPIO 14/15; cmdline.txt selects serial0 at 115200.
 enable_uart=1
 uart_2ndstage=1
 
-# Explicit kernel image name
+# Explicit AArch64 kernel image name
 kernel=kernel8.img
 
 # Use the standard start4.elf / fixup4.dat firmware pair.

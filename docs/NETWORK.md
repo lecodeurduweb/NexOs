@@ -8,7 +8,7 @@ NexOS implémente une pile réseau **100 % indépendante** en Rust `no_std` (`ne
 
 ## 2. Protocoles Implémentés & Testés
 - **Liaison & ARP** : Ethernet II (`0x0800`, `0x0806`, `0x86DD`), ARP avec validation MAC unicast, filtrage anti-spoofing hors sous-réseau et file d'attente de paquets en attente de résolution.
-- **IPv4 & Configuration** : DHCPv4 complet (`Discover → Offer → Request → Ack`, IP `10.0.2.15` sous QEMU SLIRP) avec bascule statique (`10.77.0.2/24`, testée sur TAP `nexostap0`).
+- **IPv4 & Configuration** : DHCPv4 (`Discover → Offer → Request → Ack`, IP `10.0.2.15` sous QEMU SLIRP). Sans bail DHCP valide, NexOS laisse IPv4 non configuré; aucun repli vers une adresse fixe non vérifiée n'est appliqué. Le test TAP fournit un serveur DHCP de test.
 - **IPv6 & ICMPv6 (`network/ipv6.rs`)** : Adresse Link-Local `fe80::/64` dérivée EUI-64 (`fe80:0:0:0:5054:ff:fe12:3456`), Neighbor Discovery (NS/NA) et Echo ICMPv6 auto-testés.
 - **ICMPv4, UDP, DNS** : Echo Request/Reply (ping bidirectionnel mesuré), résolveur DNS RFC 1035 (`UDP/53`, vérifié contre serveur UDP hôte).
 - **TCP (`network/tcp.rs`)** : Automate complet `Listen`/`SynReceived`/`Established`/`FinWait`/`CloseWait`/`Closed`, gestion fenêtre/ACK/retransmission et `RST` immédiat sur ports fermés (`:9999`).

@@ -4,7 +4,7 @@ Légende des états : `NON COMMENCÉ` / `EN DÉVELOPPEMENT` / `IMPLÉMENTÉ` / `
 
 | Étape | Composant | État | Cible QEMU `virt` | Cible Pi 4 (`BCM2711`) | Notes factuelles vérifiées |
 |---|---|---|---|---|---|
-| 0 | Environnement & Outillage (`build.sh`, `run.sh`, Rust `aarch64-unknown-none`) | `TESTÉ (QEMU)` | Compilé & exécuté | Compilé (`kernel8.img`, `445 800 B`, `nexos-rpi4-sd.img` `32 MiB`) | Correctif applique: force `aarch64-linux-gnu-as/ld` pour userspace au lieu de l'assembleur hôte. |
+| 0 | Environnement & Outillage (`build.sh`, `run.sh`, Rust `aarch64-unknown-none`) | `TESTÉ (QEMU)` | Compilé & exécuté | Compilé (`kernel8.img`, `445 800 B`, image SD 512 MiB par défaut avec firmware 1.20260915 vérifié) | Firmware vidéo/DTB/overlay inclus dans l'image; boot Pi 4 réel non testé. |
 | 1 | Boot ARM64 (`boot/entry.S`, EL3/EL2→EL1, pile, BSS, `_secondary_start`) | `TESTÉ (QEMU)` | `boot EL2 -> active EL1`, SMP 4 cœurs (`0b1111`) | `COMPILÉ` (`NON TESTÉ SUR MATÉRIEL`) | `HCR_EL2=1<<31`, `CPACR_EL1.FPEN=0b11` (NEON), cœurs 1..3 réveillés via PSCI `CPU_ON` |
 | 2 | UART (`pl011.rs`, `mini_uart.rs` séparé) + macros log (`kprintln!`, `klog!`) | `TESTÉ (QEMU)` | PL011 actif (`115200 8N1`) | `COMPILÉ` (`NON TESTÉ SUR MATÉRIEL`) | GPIO 14/15 `ALT0` + pull-up RXD0 (`dtoverlay=disable-bt`) |
 | 3 | Exceptions & vecteurs (`VBAR_EL1`, `vectors.S`), dump registres | `TESTÉ (QEMU)` | `CurrentEL_SPx_Sync` (`BRK #0x42`) + `ERET` OK | `COMPILÉ` (`NON TESTÉ SUR MATÉRIEL`) | `TrapFrame` 816 B sauvegardant `x0..x30`, `Q0..Q31`, `FPCR`, `FPSR` + `sched_post_switch` |

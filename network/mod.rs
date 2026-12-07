@@ -28,7 +28,7 @@ use crate::sync::SpinLock;
 use arp::{build_arp_reply, build_arp_request, is_valid_unicast_mac, parse_arp, ArpTable};
 use dhcp::{
     build_discover, build_request, parse_reply, DhcpOffer, DHCP_ACK, DHCP_CLIENT_PORT, DHCP_OFFER,
-    DHCP_SERVER_PORT,
+    DHCP_NAK, DHCP_SERVER_PORT,
 };
 use dns::{build_query, parse_response_for, DnsAnswer, DNS_PORT};
 use eth::{build_eth, parse_eth, Ipv4Addr, MacAddr, ETH_TYPE_ARP, ETH_TYPE_IPV4, ETH_TYPE_IPV6};
@@ -46,7 +46,6 @@ use udp::{build_udp, parse_udp};
 pub enum ConfigSource {
     Unconfigured,
     Dhcp,
-    StaticFallback,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -89,6 +88,7 @@ struct NetStack {
     tx_packets: u64,
     rx_bytes: u64,
     tx_bytes: u64,
+    dhcp_xid: u32,
     last_dhcp_offer: Option<DhcpOffer>,
     last_dns_answer: Option<DnsAnswer>,
     expected_dns_port: u16,
@@ -116,6 +116,7 @@ impl NetStack {
             tx_packets: 0,
             rx_bytes: 0,
             tx_bytes: 0,
+            dhcp_xid: 0,
             last_dhcp_offer: None,
             last_dns_answer: None,
             expected_dns_port: 0,
@@ -289,7 +290,9 @@ impl NetStack {
                     IP_PROTO_UDP => {
                         if let Some(udp) = parse_udp(ip.payload) {
                             if udp.dst_port == DHCP_CLIENT_PORT && udp.src_port == DHCP_SERVER_PORT {
-                                if let Some(offer) = parse_reply(udp.payload, 0x4E45_5831) {
+                                if let Some(offer) =
+                                    parse_reply(udp.payload, self.dhcp_xid, self.mac)
+                                {
                                     self.last_dhcp_offer = Some(offer);
                                 }
                             } else if udp.src_port == DNS_PORT
@@ -369,7 +372,7 @@ impl NetStack {
 static NET_STACK: SpinLock<Option<NetStack>> = SpinLock::new(None);
 
 /// Probe board NIC (VirtIO-Net on QEMU `virt`, or GENET v5 on Raspberry Pi 4),
-/// run IPv6 + mock GENET checks, perform DHCP discovery (with static fallback),
+/// run IPv6 + mock GENET checks, perform DHCP discovery,
 /// and start TCP Echo service + net-poll task.
 pub fn init(dtb: &DeviceTreeInfo) -> bool {
     match ipv6::self_test() {
@@ -402,8 +405,9 @@ pub fn init(dtb: &DeviceTreeInfo) -> bool {
 
     #[cfg(feature = "board-rpi4")]
     if dev.is_none() {
-        if let Some(genet_base) = dtb.genet_base {
+        if let (Some(genet_base), Some(phy_id)) = (dtb.genet_base, dtb.genet_phy_addr) {
             let mut genet = crate::drivers::net::genet::Bcm2711Genet::new(genet_base as usize);
+            genet.set_phy_id(phy_id);
             if let Some(m) = dtb.genet_mac {
                 genet.set_mac_addr(m);
             }
@@ -427,19 +431,11 @@ pub fn init(dtb: &DeviceTreeInfo) -> bool {
     // Attempt DHCPv4 configuration (Discover -> Offer -> Request -> Ack)
     let dhcp_ok = try_dhcp(800);
     if !dhcp_ok {
-        let mut guard = NET_STACK.lock();
-        if let Some(st) = guard.as_mut() {
-            st.ip = Ipv4Addr::new(10, 77, 0, 2);
-            st.mask = Ipv4Addr::new(255, 255, 255, 0);
-            st.gateway = Ipv4Addr::new(10, 77, 0, 1);
-            st.dns = Ipv4Addr::new(10, 77, 0, 1);
-            st.config_source = ConfigSource::StaticFallback;
-            // Announce presence with gratuitous ARP
-            let mut garp = [0u8; 32];
-            if let Some(n) = build_arp_request(&mut garp, st.mac, st.ip, st.gateway) {
-                st.send_eth_raw(MacAddr::BROADCAST, ETH_TYPE_ARP, &garp[..n]);
-            }
-        }
+        klog!(
+            LogLevel::Warn,
+            "dhcp",
+            "DHCP configuration failed; IPv4 remains unconfigured"
+        );
     }
 
     // Start built-in TCP Echo listener on port 7070 for Stage 11 validation
@@ -479,12 +475,13 @@ pub fn poll() {
 }
 
 pub fn try_dhcp(timeout_ms: u64) -> bool {
-    let xid = 0x4E45_5831u32;
+    let xid = new_dhcp_xid();
     {
         let mut guard = NET_STACK.lock();
         let Some(st) = guard.as_mut() else {
             return false;
         };
+        st.dhcp_xid = xid;
         st.last_dhcp_offer = None;
         let mut pkt = [0u8; 320];
         if let Some(n) = build_discover(&mut pkt, st.mac, xid) {
@@ -492,10 +489,10 @@ pub fn try_dhcp(timeout_ms: u64) -> bool {
         }
     }
 
-    let deadline = timer::uptime_ms() + timeout_ms;
+    let deadline = timer::uptime_ms().saturating_add(timeout_ms);
     let mut offer_opt = None;
     let mut retried = false;
-    let half = timer::uptime_ms() + timeout_ms / 2;
+    let half = timer::uptime_ms().saturating_add(timeout_ms / 2);
 
     while timer::uptime_ms() < deadline {
         {
@@ -506,6 +503,8 @@ pub fn try_dhcp(timeout_ms: u64) -> bool {
                     if off.msg_type == DHCP_OFFER {
                         offer_opt = Some(off);
                         break;
+                    } else if off.msg_type == DHCP_NAK {
+                        return false;
                     }
                 }
                 if !retried && timer::uptime_ms() >= half {
@@ -545,14 +544,22 @@ pub fn try_dhcp(timeout_ms: u64) -> bool {
         }
     }
 
-    let ack_deadline = timer::uptime_ms() + 800;
+    let ack_deadline = timer::uptime_ms().saturating_add(timeout_ms);
+    let ack_retry_at = timer::uptime_ms().saturating_add(timeout_ms / 2);
+    let mut ack_retried = false;
     while timer::uptime_ms() < ack_deadline {
         {
             let mut guard = NET_STACK.lock();
             if let Some(st) = guard.as_mut() {
                 st.poll_locked();
                 if let Some(ack) = st.last_dhcp_offer.take() {
-                    if ack.msg_type == DHCP_ACK {
+                    if ack.msg_type == DHCP_NAK {
+                        return false;
+                    }
+                    if ack.msg_type == DHCP_ACK
+                        && ack.your_ip == offer.your_ip
+                        && ack.server_ip == offer.server_ip
+                    {
                         st.ip = ack.your_ip;
                         st.mask = ack.subnet_mask;
                         st.gateway = if ack.router != Ipv4Addr::UNSPECIFIED {
@@ -562,8 +569,10 @@ pub fn try_dhcp(timeout_ms: u64) -> bool {
                         };
                         st.dns = if ack.dns_server != Ipv4Addr::UNSPECIFIED {
                             ack.dns_server
+                        } else if offer.dns_server != Ipv4Addr::UNSPECIFIED {
+                            offer.dns_server
                         } else {
-                            st.gateway
+                            Ipv4Addr::UNSPECIFIED
                         };
                         st.config_source = ConfigSource::Dhcp;
                         klog!(
@@ -579,11 +588,37 @@ pub fn try_dhcp(timeout_ms: u64) -> bool {
                         return true;
                     }
                 }
+                if !ack_retried && timer::uptime_ms() >= ack_retry_at {
+                    ack_retried = true;
+                    let mut pkt = [0u8; 320];
+                    if let Some(n) =
+                        build_request(&mut pkt, st.mac, xid, offer.your_ip, offer.server_ip)
+                    {
+                        st.send_udp_packet(
+                            Ipv4Addr::BROADCAST,
+                            DHCP_CLIENT_PORT,
+                            DHCP_SERVER_PORT,
+                            &pkt[..n],
+                        );
+                    }
+                }
             }
         }
         scheduler::sleep_ms(10);
     }
+
     false
+}
+
+fn new_dhcp_xid() -> u32 {
+    let ticks = timer::read_cntpct();
+    let mut xid = (ticks as u32) ^ (ticks >> 32) as u32 ^ timer::uptime_ms() as u32;
+    if let Some(st) = NET_STACK.lock().as_ref() {
+        for byte in st.mac.0 {
+            xid = xid.rotate_left(5) ^ byte as u32;
+        }
+    }
+    xid.max(1)
 }
 
 pub fn ping(dst: Ipv4Addr, count: u16, timeout_ms: u64) -> Vec<PingResult> {

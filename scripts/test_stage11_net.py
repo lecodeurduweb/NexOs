@@ -45,6 +45,82 @@ while True:
     sock.sendto(resp, addr)
 """
 
+DHCP_RESPONDER_CODE = """
+import socket, struct, sys
+tap, host_ip, vm_ip, host_mac = sys.argv[1:]
+def checksum(data):
+    if len(data) & 1:
+        data += b"\\0"
+    words = struct.unpack("!%dH" % (len(data) // 2), data)
+    total = sum(words)
+    total = (total & 0xffff) + (total >> 16)
+    total = (total & 0xffff) + (total >> 16)
+    return (~total) & 0xffff
+sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+sock.bind((tap, 0))
+host_mac = bytes.fromhex(host_mac.replace(":", ""))
+host_addr = socket.inet_aton(host_ip)
+vm_addr = socket.inet_aton(vm_ip)
+print("DHCP_READY", flush=True)
+while True:
+    frame, _ = sock.recvfrom(2048)
+    if len(frame) < 14 + 20 + 8 + 240 or frame[12:14] != b"\\x08\\x00":
+        continue
+    ip = frame[14:]
+    ihl = (ip[0] & 15) * 4
+    if len(ip) < ihl + 8 or ip[9] != 17:
+        continue
+    udp = ip[ihl:]
+    src_port, dst_port = struct.unpack("!HH", udp[:4])
+    if src_port != 68 or dst_port != 67:
+        continue
+    request = udp[8:]
+    if request[236:240] != bytes((99, 130, 83, 99)):
+        continue
+    msg_type = None
+    off = 240
+    while off < len(request):
+        code = request[off]
+        off += 1
+        if code == 255:
+            break
+        if code == 0:
+            continue
+        length = request[off]
+        off += 1
+        if off + length > len(request):
+            break
+        if code == 53 and length == 1:
+            msg_type = request[off]
+        off += length
+    reply_type = {1: 2, 3: 5}.get(msg_type)
+    if reply_type is None:
+        continue
+    reply = bytearray(300)
+    reply[0:3] = bytes((2, 1, 6))
+    reply[4:8] = request[4:8]
+    reply[10:12] = request[10:12]
+    reply[16:20] = vm_addr
+    reply[20:24] = host_addr
+    reply[28:34] = request[28:34]
+    reply[236:240] = bytes((99, 130, 83, 99))
+    options = bytes((
+        53, 1, reply_type, 54, 4, *host_addr,
+        1, 4, 255, 255, 255, 0,
+        3, 4, *host_addr, 6, 4, *host_addr,
+        51, 4, 0, 0, 14, 16, 255,
+    ))
+    reply[240:240 + len(options)] = options
+    udp_reply = struct.pack("!HHHH", 67, 68, 8 + len(reply), 0) + reply
+    ip_reply = struct.pack(
+        "!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp_reply), 1, 0x4000,
+        64, 17, 0, host_addr, b"\\xff\\xff\\xff\\xff"
+    )
+    ip_reply = ip_reply[:10] + struct.pack("!H", checksum(ip_reply)) + ip_reply[12:]
+    ethernet = b"\\xff" * 6 + host_mac + b"\\x08\\x00"
+    sock.send(ethernet + ip_reply + udp_reply)
+"""
+
 
 def run_cmd(cmd, check=True):
     return subprocess.run(cmd, shell=True, check=check, capture_output=True, text=True)
@@ -79,6 +155,27 @@ def start_dns_server_process():
         err = proc.stderr.read().strip()
         proc.terminate()
         raise RuntimeError(f"Host DNS server failed to bind {HOST_IP}:53: {err or ready_line}")
+    return proc
+
+
+def start_dhcp_server_process():
+    cmd = [
+        sys.executable,
+        "-c",
+        DHCP_RESPONDER_CODE,
+        TAP_IF,
+        HOST_IP,
+        VM_IP,
+        TAP_MAC,
+    ]
+    if SUDO_PREFIX:
+        cmd = ["sudo", "-n"] + cmd
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    ready_line = proc.stdout.readline().strip()
+    if ready_line != "DHCP_READY":
+        err = proc.stderr.read().strip()
+        proc.terminate()
+        raise RuntimeError(f"Host DHCP server failed to start: {err or ready_line}")
     return proc
 
 
@@ -184,6 +281,7 @@ def main():
     assert actual_mac == TAP_MAC, f"Host TAP MAC mismatch: expected {TAP_MAC}, got {actual_mac}"
 
     dns_proc = start_dns_server_process()
+    dhcp_proc = start_dhcp_server_process()
 
     master, slave = pty.openpty()
     qemu_cmd = [
@@ -213,6 +311,9 @@ def main():
         print(out, end="")
         if not ok:
             print("\n[FAIL] Did not reach nexos# prompt")
+            sys.exit(1)
+        if VM_IP not in out:
+            print("\n[FAIL] DHCP did not configure the VM with the test address")
             sys.exit(1)
 
         # Give net-poll 50ms
@@ -272,6 +373,15 @@ def main():
                 assert "nexos.local -> 10.77.0.42" in chunk, "DNS resolution failed!"
 
     finally:
+        if dhcp_proc is not None:
+            if SUDO_PREFIX:
+                run_cmd(f"sudo -n kill {dhcp_proc.pid} 2>/dev/null || true", check=False)
+            else:
+                dhcp_proc.terminate()
+            try:
+                dhcp_proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
         if dns_proc is not None:
             if SUDO_PREFIX:
                 run_cmd(f"sudo -n kill {dns_proc.pid} 2>/dev/null || true", check=False)
@@ -296,6 +406,7 @@ def main():
     assert pcap_counts["icmp_req"] >= 6
     assert pcap_counts["icmp_rep"] >= 6
     assert pcap_counts["udp_dns"] >= 2
+    assert pcap_counts["udp_dhcp"] >= 4
     assert pcap_counts["tcp"] >= 8
     print("\nALL STAGE 11 TAP + PCAP NETWORK TESTS PASSED!")
 
