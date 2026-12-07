@@ -3,6 +3,8 @@
 //! STATUS: Compiled; deterministic bus mock only. The mock does not validate
 //! BCM2711 controller behavior, SD-card signaling, or physical media I/O; no Pi 4
 //! hardware test has been performed (QEMU 7.2.22 lacks `raspi4b`).
+//! Command/data failures trigger bounded recovery before returning. A failed
+//! write may still have changed media, even when recovery succeeds.
 //! Address discovered dynamically via DTB (`compatible = "brcm,bcm2711-emmc2"`).
 
 use alloc::collections::VecDeque;
@@ -67,6 +69,12 @@ const INT_STATUS_MASK: u32 =
     INT_CMD_DONE | INT_DATA_DONE | INT_WRITE_RDY | INT_READ_RDY | INT_ERROR_DETAIL_MASK;
 const CONTROL1_RESET_CMD: u32 = 1 << 25;
 const CONTROL1_RESET_DATA: u32 = 1 << 26;
+
+#[derive(Clone, Copy)]
+enum RecoveryPhase {
+    Command,
+    Data,
+}
 
 pub trait EmmcBus: Send {
     fn read_reg(&self, off: usize) -> u32;
@@ -147,50 +155,59 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
         }
     }
 
-    /// Clear stale command/data status and wait for both inhibit bits to clear.
-    /// Recovery is bounded: a stuck controller returns an error rather than hanging.
-    fn recover_data_path(&mut self) -> Result<(), BlockError> {
+    fn recover_failure(
+        &mut self,
+        original_error: BlockError,
+        phase: Option<RecoveryPhase>,
+        status: u32,
+    ) -> BlockError {
+        self.acknowledge_error_status(status);
         self.clear_pending_status();
         let inhibit = self.read_reg(EMMC_STATUS) & 0x3;
-        if inhibit != 0 {
-            let reset = (if inhibit & 0x1 != 0 {
-                CONTROL1_RESET_CMD
-            } else {
-                0
-            }) | (if inhibit & 0x2 != 0 {
-                CONTROL1_RESET_DATA
-            } else {
-                0
-            });
+        let reset = (if matches!(phase, Some(RecoveryPhase::Command))
+            || status & INT_COMMAND_ERRORS != 0
+            || inhibit & 0x1 != 0
+        {
+            CONTROL1_RESET_CMD
+        } else {
+            0
+        }) | (if matches!(phase, Some(RecoveryPhase::Data))
+            || status & INT_DATA_ERRORS != 0
+            || inhibit & 0x2 != 0
+        {
+            CONTROL1_RESET_DATA
+        } else {
+            0
+        });
+        let recovery_failed = if reset != 0 {
             let ctl1 = self.read_reg(EMMC_CONTROL1);
             self.write_reg(EMMC_CONTROL1, ctl1 | reset);
             let mut timeout = 100_000u32;
             while self.read_reg(EMMC_CONTROL1) & reset != 0 {
                 if timeout == 0 {
-                    return Err(BlockError::NotReady);
+                    break;
                 }
                 timeout -= 1;
                 core::hint::spin_loop();
             }
-        }
-        let mut timeout = 1_000_000u32;
-        while self.read_reg(EMMC_STATUS) & 0x3 != 0 {
-            if timeout == 0 {
-                return Err(BlockError::NotReady);
+            timeout == 0 && self.read_reg(EMMC_CONTROL1) & reset != 0
+        } else {
+            false
+        };
+        let mut inhibit_timeout = 1_000_000u32;
+        while !recovery_failed && self.read_reg(EMMC_STATUS) & 0x3 != 0 {
+            if inhibit_timeout == 0 {
+                break;
             }
-            timeout -= 1;
+            inhibit_timeout -= 1;
             core::hint::spin_loop();
         }
-        Ok(())
-    }
-
-    fn check_error_status(&mut self) -> Result<(), BlockError> {
-        let status = self.read_reg(EMMC_INTERRUPT);
-        if status & INT_ERROR_MASK != 0 {
-            self.acknowledge_error_status(status);
-            return Err(BlockError::IoError);
+        if recovery_failed || self.read_reg(EMMC_STATUS) & 0x3 != 0 {
+            self.initialized = false;
+            BlockError::NotReady
+        } else {
+            original_error
         }
-        Ok(())
     }
 
     fn send_cmd(&mut self, cmd: u32, arg: u32) -> Result<u32, BlockError> {
@@ -203,7 +220,8 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
         };
         while (self.read_reg(EMMC_STATUS) & inhibit_mask) != 0 {
             if timeout == 0 {
-                return Err(BlockError::NotReady);
+                let error = self.recover_failure(BlockError::NotReady, None, 0);
+                return Err(error);
             }
             timeout -= 1;
             core::hint::spin_loop();
@@ -216,8 +234,9 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
         loop {
             let irpt = self.read_reg(EMMC_INTERRUPT);
             if (irpt & INT_ERROR_MASK) != 0 {
-                self.acknowledge_error_status(irpt);
-                return Err(BlockError::IoError);
+                let error =
+                    self.recover_failure(BlockError::IoError, Some(RecoveryPhase::Command), irpt);
+                return Err(error);
             }
             if (irpt & INT_CMD_DONE) != 0 {
                 self.write_reg(EMMC_INTERRUPT, INT_CMD_DONE);
@@ -228,7 +247,9 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
                 return Ok(response);
             }
             if timeout == 0 {
-                return Err(BlockError::IoError);
+                let error =
+                    self.recover_failure(BlockError::IoError, Some(RecoveryPhase::Command), 0);
+                return Err(error);
             }
             timeout -= 1;
             core::hint::spin_loop();
@@ -240,15 +261,26 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
         loop {
             let irpt = self.read_reg(EMMC_INTERRUPT);
             if (irpt & INT_ERROR_MASK) != 0 {
-                self.acknowledge_error_status(irpt);
-                return Err(BlockError::IoError);
+                let phase = if bit == INT_CMD_DONE {
+                    RecoveryPhase::Command
+                } else {
+                    RecoveryPhase::Data
+                };
+                let error = self.recover_failure(BlockError::IoError, Some(phase), irpt);
+                return Err(error);
             }
             if (irpt & bit) != 0 {
                 self.write_reg(EMMC_INTERRUPT, bit);
                 return Ok(());
             }
             if timeout == 0 {
-                return Err(BlockError::IoError);
+                let phase = if bit == INT_CMD_DONE {
+                    RecoveryPhase::Command
+                } else {
+                    RecoveryPhase::Data
+                };
+                let error = self.recover_failure(BlockError::IoError, Some(phase), 0);
+                return Err(error);
             }
             timeout -= 1;
             core::hint::spin_loop();
@@ -419,7 +451,6 @@ impl<B: EmmcBus> BlockDevice for Bcm2711Emmc2Generic<B> {
         for s in 0..secs {
             let cur_lba = lba + s;
             let addr = self.command_address(cur_lba)?;
-            self.recover_data_path()?;
             self.write_reg(EMMC_BLKSIZECNT, (1 << 16) | 512);
             self.send_cmd(CMD_READ_SINGLE, addr)?;
             self.wait_int(INT_READ_RDY)?;
@@ -441,7 +472,6 @@ impl<B: EmmcBus> BlockDevice for Bcm2711Emmc2Generic<B> {
         for s in 0..secs {
             let cur_lba = lba + s;
             let addr = self.command_address(cur_lba)?;
-            self.recover_data_path()?;
             self.write_reg(EMMC_BLKSIZECNT, (1 << 16) | 512);
             self.send_cmd(CMD_WRITE_SINGLE, addr)?;
             self.wait_int(INT_WRITE_RDY)?;
