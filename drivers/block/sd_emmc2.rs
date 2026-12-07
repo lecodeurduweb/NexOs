@@ -31,16 +31,24 @@ const EMMC_IRPT_MASK: usize = 0x34;
 const EMMC_IRPT_EN: usize = 0x38;
 const EMMC_SLOTISR_VER: usize = 0xFC;
 
-const CMD_GO_IDLE: u32 = 0 << 24;
-const CMD_ALL_SEND_CID: u32 = (2 << 24) | (1 << 16); // R2 136-bit
-const CMD_SEND_REL_ADDR: u32 = (3 << 24) | (2 << 16); // R6 48-bit
-const CMD_SELECT_CARD: u32 = (7 << 24) | (3 << 16); // R1b
-const CMD_SEND_IF_COND: u32 = (8 << 24) | (2 << 16); // R7
-const CMD_SEND_CSD: u32 = (9 << 24) | (1 << 16); // R2 136-bit
-const CMD_SET_BLOCKLEN: u32 = (16 << 24) | (2 << 16); // R1
-const CMD_READ_SINGLE: u32 = (17 << 24) | (1 << 21) | (2 << 16) | (1 << 4);
-const CMD_WRITE_SINGLE: u32 = (24 << 24) | (1 << 21) | (2 << 16);
-const CMD_APP_CMD: u32 = (55 << 24) | (2 << 16);
+const CMD_CRC_CHECK: u32 = 1 << 19;
+const CMD_INDEX_CHECK: u32 = 1 << 20;
+const CMD_HAS_DATA: u32 = 1 << 21;
+const RESP_R1: u32 = (2 << 16) | CMD_CRC_CHECK | CMD_INDEX_CHECK;
+const RESP_R1B: u32 = RESP_R1 | (1 << 16);
+const RESP_R2: u32 = (1 << 16) | CMD_CRC_CHECK;
+const RESP_R3: u32 = 2 << 16;
+const CMD_GO_IDLE: u32 = 0;
+const CMD_ALL_SEND_CID: u32 = (2 << 24) | RESP_R2;
+const CMD_SEND_REL_ADDR: u32 = (3 << 24) | RESP_R1; // R6 framing
+const CMD_SELECT_CARD: u32 = (7 << 24) | RESP_R1B;
+const CMD_SEND_IF_COND: u32 = (8 << 24) | RESP_R1; // R7 framing
+const CMD_SEND_CSD: u32 = (9 << 24) | RESP_R2;
+const CMD_SET_BLOCKLEN: u32 = (16 << 24) | RESP_R1;
+const CMD_READ_SINGLE: u32 = (17 << 24) | CMD_HAS_DATA | RESP_R1 | (1 << 4);
+const CMD_WRITE_SINGLE: u32 = (24 << 24) | CMD_HAS_DATA | RESP_R1;
+const CMD_APP_CMD: u32 = (55 << 24) | RESP_R1;
+const ACMD_SEND_OP_COND: u32 = (41 << 24) | RESP_R3;
 
 const INT_CMD_DONE: u32 = 1 << 0;
 const INT_DATA_DONE: u32 = 1 << 1;
@@ -114,7 +122,12 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
 
     fn send_cmd(&mut self, cmd: u32, arg: u32) -> Result<u32, BlockError> {
         let mut timeout = 1_000_000u32;
-        let inhibit_mask = if (cmd & (1 << 21)) != 0 { 0x3 } else { 0x1 };
+        let busy_response = (cmd & (3 << 16)) == (3 << 16);
+        let inhibit_mask = if cmd & CMD_HAS_DATA != 0 || busy_response {
+            0x3
+        } else {
+            0x1
+        };
         while (self.read_reg(EMMC_STATUS) & inhibit_mask) != 0 {
             if timeout == 0 {
                 return Err(BlockError::NotReady);
@@ -135,7 +148,11 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
             }
             if (irpt & INT_CMD_DONE) != 0 {
                 self.write_reg(EMMC_INTERRUPT, INT_CMD_DONE);
-                return Ok(self.read_reg(EMMC_RESP0));
+                let response = self.read_reg(EMMC_RESP0);
+                if busy_response {
+                    self.wait_int(INT_DATA_DONE)?;
+                }
+                return Ok(response);
             }
             if timeout == 0 {
                 return Err(BlockError::IoError);
@@ -172,9 +189,11 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
         let csd_struct = (r3 >> 22) & 0x3;
         if csd_struct == 1 {
             // CSD v2.0 (SDHC/SDXC)
-            let c_size = (((r2 & 0x3F) as u64) << 16) | (((r1 >> 16) & 0xFFFF) as u64);
+            // The SDHCI strips the trailing eight bits from a 136-bit response.
+            // SD C_SIZE[69:48] therefore lands entirely in RESP1[29:8].
+            let c_size = ((r1 >> 8) & 0x3F_FFFF) as u64;
             (c_size + 1) * 1024
-        } else {
+        } else if csd_struct == 0 {
             // CSD v1.0 (SDSC)
             let read_bl_len = (r2 >> 8) & 0xF;
             let c_size = (((r2 & 0x3) as u64) << 10) | (((r1 >> 22) & 0x3FF) as u64);
@@ -182,11 +201,14 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
             let block_len = 1u64 << read_bl_len.min(11);
             let mult = 1u64 << (c_size_mult + 2);
             ((c_size + 1) * mult * block_len) / 512
+        } else {
+            0
         }
     }
 
     /// Initialize EMMC2 controller and probe SD card.
     pub fn init(&mut self) -> Result<(), BlockError> {
+        self.initialized = false;
         let ver = self.read_reg(EMMC_SLOTISR_VER);
         klog!(
             LogLevel::Info,
@@ -239,7 +261,7 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
         let mut ready = false;
         for _ in 0..1000 {
             self.send_cmd(CMD_APP_CMD, 0)?;
-            let ocr = self.send_cmd((41 << 24) | (2 << 16), 0x41FF_8000)?;
+            let ocr = self.send_cmd(ACMD_SEND_OP_COND, 0x41FF_8000)?;
             if (ocr & (1 << 31)) != 0 {
                 acmd_ocr = ocr;
                 ready = true;
@@ -260,10 +282,13 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
 
         self.send_cmd(CMD_SEND_CSD, self.rca)?;
         self.sectors = self.parse_csd_sectors();
+        if self.sectors == 0 {
+            return Err(BlockError::NotReady);
+        }
 
         self.send_cmd(CMD_SELECT_CARD, self.rca)?;
         if !self.sdhc {
-            let _ = self.send_cmd(CMD_SET_BLOCKLEN, 512);
+            self.send_cmd(CMD_SET_BLOCKLEN, 512)?;
         }
 
         self.initialized = true;
@@ -289,7 +314,8 @@ impl<B: EmmcBus> BlockDevice for Bcm2711Emmc2Generic<B> {
             return Err(BlockError::InvalidSize);
         }
         let secs = (buf.len() / 512) as u64;
-        if self.sectors > 0 && lba.checked_add(secs).ok_or(BlockError::OutOfBounds)? > self.sectors {
+        if self.sectors > 0 && lba.checked_add(secs).ok_or(BlockError::OutOfBounds)? > self.sectors
+        {
             return Err(BlockError::OutOfBounds);
         }
 
@@ -320,7 +346,8 @@ impl<B: EmmcBus> BlockDevice for Bcm2711Emmc2Generic<B> {
             return Err(BlockError::InvalidSize);
         }
         let secs = (buf.len() / 512) as u64;
-        if self.sectors > 0 && lba.checked_add(secs).ok_or(BlockError::OutOfBounds)? > self.sectors {
+        if self.sectors > 0 && lba.checked_add(secs).ok_or(BlockError::OutOfBounds)? > self.sectors
+        {
             return Err(BlockError::OutOfBounds);
         }
 
@@ -399,16 +426,27 @@ pub fn self_test_mock() -> Result<u64, BlockError> {
                         st.irpt |= INT_ERR;
                         return;
                     }
+                    let checks = val & (CMD_CRC_CHECK | CMD_INDEX_CHECK);
+                    let expected_checks = match cmd {
+                        0 | 41 => 0,
+                        2 | 9 => CMD_CRC_CHECK,
+                        _ => CMD_CRC_CHECK | CMD_INDEX_CHECK,
+                    };
+                    if checks != expected_checks {
+                        st.irpt |= INT_ERR;
+                        return;
+                    }
                     st.irpt |= INT_CMD_DONE;
                     match cmd {
                         8 => st.resp[0] = st.arg1,
                         41 => st.resp[0] = (1 << 31) | (1 << 30), // Ready + SDHC
                         3 => st.resp[0] = 0x1234_0000,
+                        7 => st.irpt |= INT_DATA_DONE,
                         9 => {
                             // CSD v2.0 with C_SIZE=3 => 4096 sectors (2 MiB mock SD card)
                             st.resp[3] = 1 << 22;
                             st.resp[2] = 0;
-                            st.resp[1] = 3 << 16;
+                            st.resp[1] = 3 << 8;
                         }
                         17 => {
                             let lba = st.arg1 as usize;
