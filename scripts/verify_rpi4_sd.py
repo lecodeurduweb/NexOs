@@ -13,10 +13,17 @@ Performs strict validation of:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import struct
 import sys
 import tempfile
+
+
+if __package__:
+    from .rpi4_firmware import FIRMWARE_SHA256
+else:
+    from rpi4_firmware import FIRMWARE_SHA256
 
 
 REQUIRED_FILES = (
@@ -258,7 +265,7 @@ def verify_sd_image(path: str, kernel8_ref: str | None = None) -> int:
 
         firmware_data = {}
         for req in REQUIRED_FILES[4:]:
-            firmware_data[req] = read_fat32_file(
+            firmware_data[req.lower()] = read_fat32_file(
                 f, part_lba, rsvd, nfats, fatsz, spc, *entries[req], max_cluster
             )
         for name in ("bcm2711-rpi-4-b.dtb", "overlays/disable-bt.dtbo"):
@@ -287,10 +294,18 @@ def verify_sd_image(path: str, kernel8_ref: str | None = None) -> int:
             ):
                 raise AssertionError(f"{name} has an invalid FDT header or structure")
 
+        for name, blob in firmware_data.items():
+            expected = FIRMWARE_SHA256[name.lower()]
+            if hashlib.sha256(blob).hexdigest() != expected:
+                raise AssertionError(f"{name} firmware SHA-256 mismatch")
+
         cfg_data = read_fat32_file(
             f, part_lba, rsvd, nfats, fatsz, spc, *entries["CONFIG.TXT"], max_cluster
         ).decode("utf-8", errors="replace")
-        config_directives = {line.strip().lower() for line in cfg_data.splitlines()}
+        config_directives = [
+            line.split("#", 1)[0].strip().lower() for line in cfg_data.splitlines()
+        ]
+        config_directives = [line for line in config_directives if line]
         for directive in (
             "arm_64bit=1",
             "enable_uart=1",
@@ -301,10 +316,19 @@ def verify_sd_image(path: str, kernel8_ref: str | None = None) -> int:
             if directive not in config_directives:
                 raise AssertionError(f"CONFIG.TXT missing required directive: {directive}")
 
+        allowed = {
+            "arm_64bit=1", "enable_uart=1", "uart_2ndstage=1", "kernel=kernel8.img",
+            "dtoverlay=disable-bt", "gpu_mem=64",
+        }
+        if len(set(config_directives)) != len(config_directives) or set(config_directives) - allowed:
+            raise AssertionError("CONFIG.TXT contains duplicate or unsupported directives")
+        if "gpu_mem=64" not in config_directives:
+            raise AssertionError("CONFIG.TXT missing required directive: gpu_mem=64")
+
         cmd_data = read_fat32_file(
             f, part_lba, rsvd, nfats, fatsz, spc, *entries["CMDLINE.TXT"], max_cluster
         ).decode("utf-8", errors="replace")
-        if "console=serial0,115200" not in cmd_data.split():
+        if [token for token in cmd_data.split() if token.startswith("console=")] != ["console=serial0,115200"]:
             raise AssertionError("CMDLINE.TXT missing console=serial0,115200")
 
     print(

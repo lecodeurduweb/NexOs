@@ -23,7 +23,7 @@
    python3 scripts/verify_rpi4_sd.py --self-test
    python3 scripts/verify_rpi4_sd.py build/rpi4/nexos-rpi4-sd.img build/rpi4/kernel8.img
    ```
-   Le build récupère depuis `raspberrypi/firmware` la version épinglée `1.20260915`, vérifie les SHA-256 des fichiers et inclut `start4.elf`, `fixup4.dat`, `bcm2711-rpi-4-b.dtb` et `overlays/disable-bt.dtbo`. En option, `NEXOS_RPI4_FIRMWARE_DIR` sélectionne un répertoire local contenant les quatre fichiers non vides.
+   Le build récupère depuis `raspberrypi/firmware` la version épinglée `1.20260915`, vérifie les SHA-256 des fichiers et inclut `start4.elf`, `fixup4.dat`, `bcm2711-rpi-4-b.dtb` et `overlays/disable-bt.dtbo`. En option, `NEXOS_RPI4_FIRMWARE_DIR` sélectionne un répertoire local contenant les quatre fichiers aux SHA-256 épinglés.
 2. Flashez `build/rpi4/nexos-rpi4-sd.img` via Raspberry Pi Imager ou un outil équivalent. Avant une commande d'écriture directe, vérifiez soigneusement l'identité de la microSD; l'écriture efface le support sélectionné.
 3. *(Note : `bootcode.bin` réside dans l'EEPROM SPI du Pi 4 et n'est pas requis sur la SD.)*
 

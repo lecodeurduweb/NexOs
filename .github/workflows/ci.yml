@@ -90,18 +90,11 @@ jobs:
           mkdir -p logs
           set -o pipefail
           bash build.sh sd 2>&1 | tee logs/build-sd.log
-      - name: Security W^X ELF segment verification
+      - name: AArch64 ELF entry, symbols and W^X verification
         run: |
           mkdir -p logs
           set -o pipefail
-          { aarch64-linux-gnu-readelf -lW build/userspace/init.elf
-            aarch64-linux-gnu-readelf -lW build/qemu_virt/nexos-qemu.elf
-            aarch64-linux-gnu-readelf -lW build/rpi4/nexos-rpi4.elf
-            ! aarch64-linux-gnu-readelf -lW build/userspace/init.elf | grep -q RWE
-            ! aarch64-linux-gnu-readelf -lW build/qemu_virt/nexos-qemu.elf | grep -q RWE
-            ! aarch64-linux-gnu-readelf -lW build/rpi4/nexos-rpi4.elf | grep -q RWE
-            echo "W^X PASS: 0 RWE segments in init.elf, nexos-qemu.elf, nexos-rpi4.elf"
-          } 2>&1 | tee logs/security-wx.log
+          bash scripts/verify_elf.sh 2>&1 | tee logs/security-wx.log
       - name: QEMU virt end-to-end tests
         env:
           NEXOS_REQUIRE_TAP: "1"
@@ -142,14 +135,19 @@ jobs:
           mkdir -p logs
           set -o pipefail
           python3 scripts/test_real_qwen_model.py 2>&1 | tee logs/real-qwen-model.log
-      - name: Upload logs and build artifacts
+      - name: Upload diagnostic logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nexos-ci-${{ github.run_id }}
+          name: nexos-logs-${{ github.run_id }}
+          if-no-files-found: warn
+          path: logs/
+      - name: Upload verified Raspberry Pi 4 image
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexos-rpi4-${{ github.run_id }}
           if-no-files-found: error
           path: |
-            logs/
             build/rpi4/nexos-rpi4-sd.img
             build/rpi4/kernel8.img
-            target/aarch64-unknown-none/release/nexos-kernel
+            logs/rpi4-sha256.log

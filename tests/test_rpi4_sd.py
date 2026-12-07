@@ -1,4 +1,6 @@
 from pathlib import Path
+import hashlib
+from unittest.mock import patch
 import shutil
 import struct
 import subprocess
@@ -7,6 +9,7 @@ import unittest
 
 from scripts.mk_rpi4_sd import build_rpi4_sd_image, resolve_firmware_dir
 from scripts.verify_rpi4_sd import verify_sd_image
+from scripts.rpi4_firmware import FIRMWARE_SHA256
 
 
 class FirmwareDirectoryTests(unittest.TestCase):
@@ -14,6 +17,11 @@ class FirmwareDirectoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             firmware = Path(temp_dir)
             (firmware / "overlays").mkdir()
+            manifest_patch = patch.dict(FIRMWARE_SHA256, {
+                name: hashlib.sha256(b"firmware").hexdigest() for name in FIRMWARE_SHA256
+            })
+            manifest_patch.start()
+            self.addCleanup(manifest_patch.stop)
             for name in ("start4.elf", "fixup4.dat", "bcm2711-rpi-4-b.dtb"):
                 (firmware / name).write_bytes(b"firmware")
             with self.assertRaisesRegex(ValueError, "overlays/disable-bt.dtbo"):
@@ -48,9 +56,14 @@ class Rpi4SdImageTests(unittest.TestCase):
         cls.config = cls.root / "config.txt"
         cls.config.write_text(
             "arm_64bit=1\nenable_uart=1\nuart_2ndstage=1\n"
-            "kernel=kernel8.img\ndtoverlay=disable-bt\n",
+            "kernel=kernel8.img\ndtoverlay=disable-bt\ngpu_mem=64\n",
             encoding="ascii",
         )
+        digests = {name: hashlib.sha256((cls.firmware / name).read_bytes()).hexdigest()
+                   for name in FIRMWARE_SHA256}
+        manifest_patch = patch.dict(FIRMWARE_SHA256, digests)
+        manifest_patch.start()
+        cls.addClassCleanup(manifest_patch.stop)
         cls.image = cls.root / "valid.img"
         build_rpi4_sd_image(
             str(cls.kernel),
@@ -67,6 +80,7 @@ class Rpi4SdImageTests(unittest.TestCase):
     def copy_image(self, name):
         path = self.root / name
         shutil.copyfile(self.image, path)
+        self.addCleanup(path.unlink)
         return path
 
     def replace_in_image(self, image, source, destination):
@@ -109,6 +123,23 @@ class Rpi4SdImageTests(unittest.TestCase):
         other_kernel.write_bytes(b"not the built kernel")
         with self.assertRaisesRegex(AssertionError, "does not match"):
             verify_sd_image(str(self.image), str(other_kernel))
+
+    def test_missing_dtb_overlay_and_kernel(self):
+        image = self.copy_image("missing-required.img")
+        for path in ("bcm2711-rpi-4-b.dtb", "overlays/disable-bt.dtbo", "kernel8.img"):
+            with self.subTest(path=path):
+                shutil.copyfile(self.image, image)
+                subprocess.run(["mdel", "-i", f"{image}@@1048576", "::/" + path], check=True)
+                with self.assertRaisesRegex(AssertionError, "Missing required FAT32 file"):
+                    verify_sd_image(str(image), str(self.kernel))
+
+    def test_nonempty_truncated_firmware_fails(self):
+        image = self.copy_image("truncated.img")
+        shortened = self.root / "short.elf"
+        shortened.write_bytes((self.firmware / "start4.elf").read_bytes()[:-1])
+        self.replace_in_image(image, shortened, "::/start4.elf")
+        with self.assertRaisesRegex(AssertionError, "firmware SHA-256 mismatch"):
+            verify_sd_image(str(image), str(self.kernel))
 
     def test_verifier_checks_uart_and_aarch64_configuration(self):
         image = self.copy_image("missing-uart.img")

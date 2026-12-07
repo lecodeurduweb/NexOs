@@ -25,16 +25,12 @@ import tempfile
 import urllib.request
 
 
-FIRMWARE_VERSION = "1.20260915"
-FIRMWARE_BASE_URL = (
-    f"https://raw.githubusercontent.com/raspberrypi/firmware/{FIRMWARE_VERSION}/boot/"
-)
-FIRMWARE_SHA256 = {
-    "start4.elf": "560ead37044d849325755d3684ac1f74654b3ce6450604a42df6dd832cda9ede",
-    "fixup4.dat": "d181d5055daebac22513d6904fa9ce21d1e99b852cc391af095ade6f0b45c400",
-    "bcm2711-rpi-4-b.dtb": "75761b73c284e26623e4d1624bff13e67bce2ae620880efd81d6571a3739fcfb",
-    "overlays/disable-bt.dtbo": "ea69d22dedc607fee75eec57d8a4cc0f0eab93cd75393e61a64c49fbac912d02",
-}
+if __package__:
+    from .rpi4_firmware import FIRMWARE_BASE_URL, FIRMWARE_SHA256, FIRMWARE_VERSION
+    from .verify_rpi4_sd import verify_sd_image
+else:
+    from rpi4_firmware import FIRMWARE_BASE_URL, FIRMWARE_SHA256, FIRMWARE_VERSION
+    from verify_rpi4_sd import verify_sd_image
 
 README_FIRMWARE = b"""NexOS Raspberry Pi 4 (BCM2711) Boot Partition
 ==============================================
@@ -91,6 +87,8 @@ def resolve_firmware_dir(firmware_dir: Path | None) -> Path:
         if firmware_dir is not None:
             if not target.is_file() or target.stat().st_size == 0:
                 raise ValueError(f"Missing or empty Raspberry Pi firmware file: {target}")
+            if hashlib.sha256(target.read_bytes()).hexdigest() != expected_hash:
+                raise ValueError(f"Local Raspberry Pi firmware integrity check failed for {name}")
             continue
         if target.is_file() and target.stat().st_size:
             digest = hashlib.sha256(target.read_bytes()).hexdigest()
@@ -270,12 +268,15 @@ def build_rpi4_sd_image(
             stream.write(fat)
         del fat
         volume = f"{image}@@{part_start * 512}"
-        subprocess.run(["mmd", "-i", volume, "::/overlays"], check=True)
+        env = dict(os.environ, SOURCE_DATE_EPOCH="946684800", TZ="UTC")
+        subprocess.run(["mmd", "-i", volume, "::/overlays"], check=True, env=env)
         for name in firmware_files:
             subprocess.run(
                 ["mcopy", "-i", volume, str((firmware_dir / name).resolve()), "::/" + name],
                 check=True,
+                env=env,
             )
+        verify_sd_image(str(image), kernel8_path)
         os.replace(image, output)
     print(
         f"Created RPi4 MBR+FAT32 SD image at {out_path} ({image_mib} MiB, "
