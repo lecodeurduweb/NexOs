@@ -54,7 +54,7 @@ Cible : BCM2711 AArch64, Raspberry Pi 4 Model B 8 Gio, démarrage bare-metal via
 
 | Contrôle | Commande | Résultat |
 |---|---|---|
-| Tests hôte, DTB et DHCP | `cargo test --manifest-path host-tests/Cargo.toml --target x86_64-unknown-linux-gnu` | PASS, 27 tests |
+| Tests hôte, DTB, DHCP et SD/eMMC | `cargo test --manifest-path host-tests/Cargo.toml --target x86_64-unknown-linux-gnu` | PASS, 32 tests; SD/eMMC limité au bus simulé, aucun matériel physique testé |
 | Compilation ARM64, ELF W^X, génération SD, FAT32, QEMU virt | `python3 tests/run_all.py` | PASS pour les étapes exécutables localement |
 | Registres GENET, filtres MAC, multicast, anneaux, IRQ et SDHCI | Même suite QEMU avec les deux tests internes `self_test_mock` | SIMULÉ, assertions réussies |
 | Scénario réseau TAP/PCAP | `NEXOS_REQUIRE_TAP=1 python3 tests/run_all.py` | NON TESTÉ localement, `/dev/net/tun` absent. CI Linux configurée pour en exiger la réussite. |
