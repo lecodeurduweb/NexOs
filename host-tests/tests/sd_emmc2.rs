@@ -93,6 +93,8 @@ struct MockState {
     interrupt_acks: Vec<u32>,
     line_resets: Vec<u32>,
     fail_next: Option<InjectError>,
+    reset_stuck: bool,
+    inhibit_stuck: u32,
 }
 
 #[derive(Clone)]
@@ -114,6 +116,8 @@ impl MockBus {
             interrupt_acks: Vec::new(),
             line_resets: Vec::new(),
             fail_next: None,
+            reset_stuck: false,
+            inhibit_stuck: 0,
         }));
         (Self(Arc::clone(&state)), state)
     }
@@ -165,14 +169,18 @@ impl EmmcBus for MockBus {
                 if resets != 0 {
                     state.line_resets.push(resets);
                 }
-                if resets & CONTROL1_RESET_CMD != 0 {
+                if resets & CONTROL1_RESET_CMD != 0 && state.inhibit_stuck & 0x1 == 0 {
                     state.status &= !0x1;
                 }
-                if resets & CONTROL1_RESET_DATA != 0 {
+                if resets & CONTROL1_RESET_DATA != 0 && state.inhibit_stuck & 0x2 == 0 {
                     state.status &= !0x2;
                 }
-                state.ctl1 =
-                    (val & !(1 << 24 | CONTROL1_RESET_CMD | CONTROL1_RESET_DATA)) | (1 << 1);
+                state.status |= state.inhibit_stuck;
+                state.ctl1 = if state.reset_stuck {
+                    val & !(1 << 24)
+                } else {
+                    val & !(1 << 24 | CONTROL1_RESET_CMD | CONTROL1_RESET_DATA)
+                } | (1 << 1);
             }
             EMMC_INTERRUPT => {
                 state.interrupt_acks.push(val);
@@ -321,6 +329,13 @@ fn command_error_acknowledges_only_details_and_resets_stuck_command_line() {
         assert!(state.interrupt_acks.contains(&INT_CMD_TIMEOUT));
         assert!(state.interrupt & INT_CARD_INTERRUPT != 0);
         assert!(!state.interrupt_acks.contains(&(INT_ERR | INT_CMD_TIMEOUT)));
+        assert!(state.line_resets.contains(&CONTROL1_RESET_CMD));
+        assert_eq!(state.status & 0x1, 0);
+        assert_eq!(state.command_args.len(), 1);
+        assert!(state
+            .interrupt_acks
+            .iter()
+            .all(|ack| ack & INT_CARD_INTERRUPT == 0));
     }
 
     assert_eq!(device.read_blocks(5, &mut sector), Ok(()));
@@ -342,6 +357,9 @@ fn data_error_acknowledges_only_details_and_resets_stuck_data_line() {
         assert!(state.interrupt_acks.contains(&INT_DATA_TIMEOUT));
         assert!(state.interrupt & INT_CARD_INTERRUPT != 0);
         assert!(!state.interrupt_acks.contains(&(INT_ERR | INT_DATA_TIMEOUT)));
+        assert!(state.line_resets.contains(&CONTROL1_RESET_DATA));
+        assert_eq!(state.status & 0x2, 0);
+        assert_eq!(state.command_args.len(), 1);
     }
 
     assert_eq!(device.read_blocks(5, &mut sector), Ok(()));
@@ -349,6 +367,71 @@ fn data_error_acknowledges_only_details_and_resets_stuck_data_line() {
     assert!(state.line_resets.contains(&CONTROL1_RESET_DATA));
     assert_eq!(state.status & 0x2, 0);
     assert!(state.interrupt & INT_CARD_INTERRUPT != 0);
+}
+
+#[test]
+fn reset_completion_timeout_disables_further_io() {
+    let (mut device, state) = initialized_device(true);
+    let mut sector = [0; 512];
+    {
+        let mut state = state.lock().unwrap();
+        state.fail_next = Some(InjectError::Command);
+        state.reset_stuck = true;
+    }
+
+    assert_eq!(device.read_blocks(5, &mut sector), Err(BlockError::NotReady));
+    let commands_after_failure = state.lock().unwrap().command_args.len();
+    assert_eq!(
+        device.read_blocks(5, &mut sector),
+        Err(BlockError::NotReady)
+    );
+    assert_eq!(
+        state.lock().unwrap().command_args.len(),
+        commands_after_failure
+    );
+}
+
+#[test]
+fn inhibit_release_timeout_disables_further_io() {
+    let (mut device, state) = initialized_device(true);
+    let mut sector = [0; 512];
+    {
+        let mut state = state.lock().unwrap();
+        state.fail_next = Some(InjectError::Command);
+        state.inhibit_stuck = 0x1;
+    }
+
+    assert_eq!(device.read_blocks(5, &mut sector), Err(BlockError::NotReady));
+    assert!(state
+        .lock()
+        .unwrap()
+        .line_resets
+        .contains(&CONTROL1_RESET_CMD));
+    let commands_after_failure = state.lock().unwrap().command_args.len();
+    assert_eq!(
+        device.read_blocks(5, &mut sector),
+        Err(BlockError::NotReady)
+    );
+    assert_eq!(
+        state.lock().unwrap().command_args.len(),
+        commands_after_failure
+    );
+}
+
+#[test]
+fn interrupted_write_returns_error_with_indeterminate_media_outcome() {
+    let (mut device, state) = initialized_device(true);
+    state.lock().unwrap().fail_next = Some(InjectError::Data);
+
+    assert_eq!(
+        device.write_blocks(5, &[0; 512]),
+        Err(BlockError::IoError)
+    );
+    let state = state.lock().unwrap();
+    assert_eq!(state.command_args.len(), 1);
+    assert_eq!(state.tx_words, 128);
+    assert!(state.line_resets.contains(&CONTROL1_RESET_DATA));
+    assert_eq!(state.status & 0x2, 0);
 }
 
 #[test]
