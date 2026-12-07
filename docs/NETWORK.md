@@ -23,3 +23,24 @@ NexOS implémente une pile réseau **100 % indépendante** en Rust `no_std` (`ne
 - `TCP :7070` : Démon Echo diagnostic (`[TESTÉ (QEMU)]` sur TAP).
 - `TCP :80` : Serveur d'administration Web HTTP/1.1 authentifié (`[TESTÉ (QEMU)]`).
 - `TCP :443` : Serveur d'administration Web HTTPS **TLS 1.3** (`/api/v1/*`, `[TESTÉ (QEMU)]`).
+
+
+## Qualification Ethernet sur Livebox
+
+Démarrer avec le câble RJ45 branché et capturer l’UART PL011 à 115200 8N1.
+Relever la ligne GENET, l’adresse PHY et la négociation de vitesse et duplex.
+La ligne `DHCP ACK` indique le serveur, l’IPv4, la passerelle, le DNS et la
+durée du bail. La commande `ifconfig` expose aussi les compteurs RX, trames
+rejetées et erreurs. Vérifier l’adresse obtenue dans la liste des équipements
+de la Livebox, puis utiliser `ping <passerelle>` et ouvrir Control en HTTPS.
+
+Débrancher le câble et vérifier que le noyau reste disponible sur l’UART.
+Reconnecter le câble, vérifier la négociation, le rétablissement du trafic
+et le bail. Le client renouvelle le bail en unicast, puis le recherche en
+diffusion à T2 et retire l’IPv4 à expiration. Une négociation inactive peut
+laisser l’IPv4 à `0.0.0.0` pendant que la découverte se poursuit. `10.77.0.2`
+est une adresse du scénario de test TAP.
+
+Les tests QEMU couvrent la pile et VirtIO. Les tests GENET en mémoire couvrent
+le code des registres et des anneaux. L’horloge, le PHY, RGMII et le DMA
+effectifs sur BCM2711 doivent être qualifiés sur la carte.

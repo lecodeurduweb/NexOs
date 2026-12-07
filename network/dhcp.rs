@@ -117,7 +117,7 @@ pub fn parse_reply(buf: &[u8], expected_xid: u32, expected_mac: MacAddr) -> Opti
     }
     let your_ip = Ipv4Addr([buf[16], buf[17], buf[18], buf[19]]);
     let mut server_ip = Ipv4Addr::UNSPECIFIED;
-    let mut subnet_mask = Ipv4Addr::new(255, 255, 255, 0);
+    let mut subnet_mask = Ipv4Addr::UNSPECIFIED;
     let mut router = Ipv4Addr::UNSPECIFIED;
     let mut dns_server = Ipv4Addr::UNSPECIFIED;
     let mut lease_secs = None;
@@ -330,7 +330,9 @@ impl Client {
     pub fn receive(&mut self, packet: &[u8], mac: MacAddr, now: u64) -> Option<Action> {
         let reply = parse_reply(packet, self.xid, mac)?;
         let current = match self.state {
-            State::Selecting if reply.msg_type == DHCP_OFFER => {
+            State::Selecting
+                if reply.msg_type == DHCP_OFFER && reply.subnet_mask != Ipv4Addr::UNSPECIFIED =>
+            {
                 self.state = State::Requesting(reply);
                 self.acquisition_deadline = now.saturating_add(30_000);
                 self.begin_retries(now);
@@ -352,6 +354,9 @@ impl Client {
             return None;
         }
         let mut lease = reply;
+        if lease.subnet_mask == Ipv4Addr::UNSPECIFIED {
+            lease.subnet_mask = current.subnet_mask;
+        }
         if lease.router == Ipv4Addr::UNSPECIFIED {
             lease.router = current.router;
         }

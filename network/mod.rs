@@ -494,7 +494,7 @@ pub fn init(dtb: &DeviceTreeInfo) -> bool {
     klog!(
         LogLevel::Info,
         "net",
-        "Network ready ({:?}): MAC={} IP={} IPv6={} MASK={} GW={} DNS={} | TCP Echo :7070",
+        "Network interface initialized ({:?}): MAC={} IP={} IPv6={} MASK={} GW={} DNS={} | TCP Echo :7070",
         st.config_source,
         mac,
         st.ip,

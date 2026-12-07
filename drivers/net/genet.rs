@@ -285,6 +285,18 @@ impl Bcm2711Genet {
             let command = speed | duplex | CMD_TX_EN | CMD_RX_EN;
             if command != self.read32(UMAC_CMD) {
                 self.write32(UMAC_CMD, command);
+                let mbps = match speed {
+                    CMD_SPEED_1000 => 1000,
+                    CMD_SPEED_100 => 100,
+                    _ => 10,
+                };
+                klog!(
+                    LogLevel::Info,
+                    "genet",
+                    "PHY negotiated {} Mbps {} duplex",
+                    mbps,
+                    if full_duplex { "full" } else { "half" }
+                );
             }
             if oob & OOB_LINK == 0 {
                 self.write32(EXT_RGMII_OOB_CTRL, oob | OOB_LINK);
@@ -294,6 +306,11 @@ impl Bcm2711Genet {
             if oob & OOB_LINK != 0 {
                 self.write32(EXT_RGMII_OOB_CTRL, oob & !OOB_LINK);
                 self.write32(UMAC_CMD, 0);
+                klog!(
+                    LogLevel::Warn,
+                    "genet",
+                    "PHY link lost or negotiation incomplete"
+                );
             }
             false
         }
