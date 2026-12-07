@@ -138,6 +138,17 @@ const BMCR_POWER_DOWN: u16 = 1 << 11;
 const BMCR_ISOLATE: u16 = 1 << 10;
 const BMCR_RESTART_AUTONEG: u16 = 1 << 9;
 const BMSR_NEGOTIATED_LINK: u16 = (1 << 2) | (1 << 5);
+// Broadcom BCM54210E model match and Clause-22 shadow registers.
+const BCM54210E_MODEL: u32 = 0x600D_84A0;
+const BCM54XX_AUX_CONTROL: u32 = 0x18;
+const BCM54XX_MISC_SHADOW: u16 = 7;
+const BCM54XX_MISC_READ: u16 = (BCM54XX_MISC_SHADOW << 12) | BCM54XX_MISC_SHADOW;
+const BCM54XX_RX_SKEW: u16 = 1 << 8;
+const BCM54XX_SHADOW: u32 = 0x1C;
+const BCM54XX_CLOCK_SHADOW: u16 = 3 << 10;
+const BCM54XX_CLOCK_DATA: u16 = 0x03FF;
+const BCM54XX_TX_DELAY: u16 = 1 << 9;
+const BCM54XX_SHADOW_WRITE: u16 = 1 << 15;
 const MII_ADVERTISE: u32 = 4;
 const MII_LPA: u32 = 5;
 const MII_CTRL1000: u32 = 9;
@@ -316,20 +327,74 @@ impl Bcm2711Genet {
         }
     }
 
+    fn mdio_write(&self, reg: u32, value: u16) -> Result<(), NetError> {
+        self.mdio_transaction(reg, MDIO_WRITE | u32::from(value))
+            .map(|_| ())
+            .ok_or(NetError::HardwareError)
+    }
+
+    fn set_bcm54210e_rxid(&self) -> Result<bool, NetError> {
+        // PHY supplies only the receive delay in rgmii-rxid mode.
+        self.mdio_write(BCM54XX_AUX_CONTROL, BCM54XX_MISC_READ)?;
+        let misc = self
+            .mdio_read(BCM54XX_AUX_CONTROL)
+            .ok_or(NetError::HardwareError)?;
+        let update_rx = misc & BCM54XX_RX_SKEW == 0;
+        if update_rx {
+            let value = (misc & !7) | BCM54XX_MISC_SHADOW | BCM54XX_RX_SKEW;
+            self.mdio_write(BCM54XX_AUX_CONTROL, BCM54XX_SHADOW_WRITE | value)?;
+            self.mdio_write(BCM54XX_AUX_CONTROL, BCM54XX_MISC_READ)?;
+            if self
+                .mdio_read(BCM54XX_AUX_CONTROL)
+                .ok_or(NetError::HardwareError)?
+                & BCM54XX_RX_SKEW
+                == 0
+            {
+                return Err(NetError::HardwareError);
+            }
+        }
+
+        self.mdio_write(BCM54XX_SHADOW, BCM54XX_CLOCK_SHADOW)?;
+        let clock = self
+            .mdio_read(BCM54XX_SHADOW)
+            .ok_or(NetError::HardwareError)?;
+        let update_tx = clock & BCM54XX_TX_DELAY != 0;
+        if update_tx {
+            let data = clock & (BCM54XX_CLOCK_DATA & !BCM54XX_TX_DELAY);
+            self.mdio_write(
+                BCM54XX_SHADOW,
+                BCM54XX_SHADOW_WRITE | BCM54XX_CLOCK_SHADOW | data,
+            )?;
+            self.mdio_write(BCM54XX_SHADOW, BCM54XX_CLOCK_SHADOW)?;
+            if self
+                .mdio_read(BCM54XX_SHADOW)
+                .ok_or(NetError::HardwareError)?
+                & BCM54XX_TX_DELAY
+                != 0
+            {
+                return Err(NetError::HardwareError);
+            }
+        }
+        Ok(update_rx || update_tx)
+    }
+
     pub fn prepare_phy(&self) -> Result<(), NetError> {
         let first = self.mdio_read(MII_PHY_ID1).ok_or(NetError::HardwareError)?;
         let second = self.mdio_read(MII_PHY_ID2).ok_or(NetError::HardwareError)?;
         if (first, second) == (0, 0) || (first, second) == (u16::MAX, u16::MAX) {
             return Err(NetError::HardwareError);
         }
+        let model = ((u32::from(first) << 16) | u32::from(second)) & !0x0F;
+        let timing_changed = if model == BCM54210E_MODEL {
+            self.set_bcm54210e_rxid()?
+        } else {
+            // An unrecognized PHY may have different vendor shadow registers.
+            false
+        };
         let control = self.mdio_read(MII_BMCR).ok_or(NetError::HardwareError)?;
         let active = (control & !(BMCR_POWER_DOWN | BMCR_ISOLATE)) | BMCR_AUTONEG;
-        if active != control {
-            self.mdio_transaction(
-                MII_BMCR,
-                MDIO_WRITE | u32::from(active | BMCR_RESTART_AUTONEG),
-            )
-            .ok_or(NetError::HardwareError)?;
+        if active != control || timing_changed {
+            self.mdio_write(MII_BMCR, active | BMCR_RESTART_AUTONEG)?;
             let observed = self.mdio_read(MII_BMCR).ok_or(NetError::HardwareError)?;
             if observed & (BMCR_AUTONEG | BMCR_POWER_DOWN | BMCR_ISOLATE) != BMCR_AUTONEG {
                 return Err(NetError::HardwareError);
