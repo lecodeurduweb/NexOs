@@ -455,8 +455,25 @@ pub fn init(dtb: &DeviceTreeInfo) -> bool {
             if let Some(m) = dtb.genet_mac {
                 genet.set_mac_addr(m);
             }
-            if genet.init().is_ok() {
-                dev = Some(Box::new(genet));
+            if !dtb.genet_rxid {
+                klog!(LogLevel::Error, "genet", "Unsupported or missing PHY mode (expected rgmii-rxid)");
+            } else {
+                let result = genet.init().and_then(|()| {
+                    let result = genet.prepare_phy();
+                    if result.is_err() {
+                        genet.free_rings();
+                    }
+                    result
+                });
+                match result {
+                    Ok(()) => {
+                        if let Some(irq) = dtb.genet_irq {
+                            genet.enable_completion_irq(irq);
+                        }
+                        dev = Some(Box::new(genet));
+                    }
+                    Err(err) => klog!(LogLevel::Error, "genet", "Initialization failed: {:?}", err),
+                }
             }
         }
     }

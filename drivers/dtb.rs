@@ -168,6 +168,8 @@ pub struct DeviceTreeInfo {
     pub genet_size: u64,
     pub genet_mac: Option<[u8; 6]>,
     pub genet_phy_addr: Option<u8>,
+    pub genet_irq: Option<u32>,
+    pub genet_rxid: bool,
     pub emmc2_base: Option<u64>,
     pub rng200_base: Option<u64>,
 }
@@ -196,6 +198,8 @@ impl DeviceTreeInfo {
             genet_size: 0,
             genet_mac: None,
             genet_phy_addr: None,
+            genet_irq: None,
+            genet_rxid: false,
             emmc2_base: None,
             rng200_base: None,
         }
@@ -420,6 +424,7 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
     let mut local_phandle: Option<u32> = None;
     let mut local_phy_handle: Option<u32> = None;
     let mut node_disabled = false;
+    let mut phy_rxid = false;
     let mut genet_phy_handle: Option<u32> = None;
     let mut phy_handles = [0u32; 16];
     let mut phy_addresses = [0u8; 16];
@@ -440,6 +445,7 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
                              mac_opt: Option<[u8; 6]>,
                              phandle: Option<u32>,
                              phy_handle: Option<u32>,
+                             phy_rxid: bool,
                              disabled: bool| {
         if depth < 2 {
             return;
@@ -616,9 +622,17 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
 
         // BCM2711 GENET / EMMC2
         if compat_contains(compat, "brcm,bcm2711-genet-v5") {
-            if let Some((b, size)) = read_reg_pair(0).filter(|&(base, size)| base != 0 && size >= 0x504c) {
+            if let Some((b, size)) = read_reg_pair(0).filter(|&(base, size)| base != 0 && size >= 0x5050) {
                 info.genet_base = Some(b);
                 info.genet_size = size;
+            }
+            info.genet_rxid = phy_rxid;
+            // The first GENET interrupt is INTRL2_0. The official DTB
+            // supplies a level-high GIC SPI for this interrupt.
+            if let (Some(0), Some(number), Some(4)) =
+                (read_be32(irq, 0), read_be32(irq, 4), read_be32(irq, 8))
+            {
+                info.genet_irq = number.checked_add(32).filter(|&id| id < 1020);
             }
             genet_phy_handle = phy_handle;
             if mac_opt.is_some() {
@@ -680,6 +694,7 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
                         local_mac,
                         local_phandle,
                         local_phy_handle,
+                        phy_rxid,
                         node_disabled,
                     );
                 }
@@ -715,6 +730,7 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
                 local_phandle = None;
                 local_phy_handle = None;
                 node_disabled = false;
+                phy_rxid = false;
                 active_node_finalized = false;
             }
             FDT_END_NODE => {
@@ -737,6 +753,7 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
                         local_mac,
                         local_phandle,
                         local_phy_handle,
+                        phy_rxid,
                         node_disabled,
                     );
                     active_node_finalized = true;
@@ -859,6 +876,9 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
                         }
                         "phandle" | "linux,phandle" => {
                             local_phandle = read_be32(val, 0);
+                        }
+                        "phy-mode" | "phy-connection-type" => {
+                            phy_rxid = cstr_from_bytes(val) == "rgmii-rxid";
                         }
                         "phy-handle" => {
                             local_phy_handle = read_be32(val, 0);

@@ -2,7 +2,7 @@
 //!
 //! STATUS: Compiled; deterministic MMIO mock only. The mock does not validate
 //! BCM2711 register behavior, DMA, PHY/link, or packet I/O; no Pi 4 hardware test
-//! has been performed (QEMU 7.2 lacks `raspi4b`).
+//! has been performed. See docs/RPI4_OFFICIAL_DRIVERS.md for provenance.
 //! Discovered dynamically from DTB `compatible = "brcm,bcm2711-genet-v5"`.
 //! Enforces 32-bit DMA descriptor addresses (`alloc_frame_below(0x1_0000_0000)`)
 //! for BCM2711 peripheral DMA compatibility on 8 GiB boards.
@@ -11,6 +11,7 @@
 
 use alloc::vec;
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use crate::drivers::net::{NetDevice, NetError, RxOutcome};
 use crate::klog;
@@ -21,7 +22,6 @@ use crate::memory::phys;
 const SYS_REV_CTRL: usize = 0x000;
 const SYS_PORT_CTRL: usize = 0x004;
 const SYS_RBUF_FLUSH_CTRL: usize = 0x008;
-const SYS_TBUF_FLUSH_CTRL: usize = 0x00C;
 
 const EXT_RGMII_OOB_CTRL: usize = 0x08C;
 
@@ -32,6 +32,30 @@ const INTRL2_0_MASK_STATUS: usize = 0x20C;
 const INTRL2_0_MASK_SET: usize = 0x210;
 const INTRL2_0_MASK_CLEAR: usize = 0x214;
 const INTRL2_1_OFFSET: usize = 0x40;
+const DEFAULT_RING_IRQS: u32 = (1 << 13) | (1 << 16);
+static IRQ_BASE: AtomicUsize = AtomicUsize::new(0);
+static IRQ_LINE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Acknowledge queue-16 completions without acquiring the network lock.
+pub fn handle_irq(intid: u32) -> bool {
+    if intid != IRQ_LINE.load(Ordering::Acquire) {
+        return false;
+    }
+    let base = IRQ_BASE.load(Ordering::Relaxed);
+    clear_completion_irq(base);
+    true
+}
+
+fn clear_completion_irq(base: usize) {
+    unsafe {
+        let status = read_volatile((base + INTRL2_0_STAT) as *const u32);
+        write_volatile(
+            (base + INTRL2_0_CLEAR) as *mut u32,
+            status & DEFAULT_RING_IRQS,
+        );
+    }
+    crate::arch::dsb_sy();
+}
 const RBUF_CTRL: usize = 0x300;
 const RBUF_64B_EN: u32 = 1 << 0;
 const RBUF_ALIGN_2B: u32 = 1 << 1;
@@ -44,7 +68,11 @@ const UMAC_CMD: usize = 0x808;
 const UMAC_MAC0: usize = 0x80C;
 const UMAC_MAC1: usize = 0x810;
 const UMAC_MAX_FRAME_LEN: usize = 0x814;
+const UMAC_TX_FLUSH: usize = 0xB34;
 const UMAC_MIB_CTRL: usize = 0xD80;
+const UMAC_MDF_CTRL: usize = 0xE50;
+const UMAC_MDF_ADDR: usize = 0xE54;
+const MDF_FILTER_COUNT: usize = 17;
 const MDIO_CMD: usize = 0xE14;
 
 // RDMA / TDMA descriptor & ring register bases
@@ -54,6 +82,9 @@ const DMA_RING_REG_BASE_OFF: usize = 0x0C00;
 const DMA_RING_CFG_OFF: usize = 0x1040;
 const DMA_CTRL_OFF: usize = 0x1044;
 const DMA_STATUS_OFF: usize = 0x1048;
+const DMA_SCB_BURST_OFF: usize = 0x104C;
+const BCM2711_SCB_BURST: u32 = 8;
+const DMA_DISABLED: u32 = 1;
 
 const DEFAULT_RING_IDX: usize = 16;
 const RING_REG_STRIDE: usize = 0x40;
@@ -95,9 +126,17 @@ const CMD_SW_RESET: u32 = 1 << 13;
 const MDIO_START_BUSY: u32 = 1 << 29;
 const MDIO_READ_FAIL: u32 = 1 << 28;
 const MDIO_READ: u32 = 1 << 27;
+const MDIO_WRITE: u32 = 1 << 26;
 const MDIO_PMD_SHIFT: u32 = 21;
 const MDIO_REG_SHIFT: u32 = 16;
+const MII_BMCR: u32 = 0;
 const MII_BMSR: u32 = 1;
+const MII_PHY_ID1: u32 = 2;
+const MII_PHY_ID2: u32 = 3;
+const BMCR_AUTONEG: u16 = 1 << 12;
+const BMCR_POWER_DOWN: u16 = 1 << 11;
+const BMCR_ISOLATE: u16 = 1 << 10;
+const BMCR_RESTART_AUTONEG: u16 = 1 << 9;
 const BMSR_NEGOTIATED_LINK: u16 = (1 << 2) | (1 << 5);
 const MII_ADVERTISE: u32 = 4;
 const MII_LPA: u32 = 5;
@@ -110,6 +149,7 @@ const DMA_EOP: u32 = 1 << 14;
 const DMA_TX_APPEND_CRC: u32 = 1 << 6;
 const DMA_TX_QTAG_MASK: u32 = 0x3F << 7;
 const DMA_LEN_SHIFT: u32 = 16;
+const DMA_RX_ERROR_MASK: u32 = 0x001F; // OV, CRC, RXER, NO, LG
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -148,8 +188,18 @@ impl Bcm2711Genet {
         }
     }
 
+    pub fn enable_completion_irq(&self, intid: u32) {
+        if self.initialized {
+            IRQ_BASE.store(self.base, Ordering::Relaxed);
+            IRQ_LINE.store(intid, Ordering::Release);
+            self.write32(INTRL2_0_CLEAR, DEFAULT_RING_IRQS);
+            crate::drivers::gicv2::enable_irq(intid);
+            self.write32(INTRL2_0_MASK_CLEAR, DEFAULT_RING_IRQS);
+        }
+    }
+
     pub fn set_mac_addr(&mut self, mac: [u8; 6]) {
-        if mac != [0; 6] {
+        if mac != [0; 6] && mac[0] & 1 == 0 {
             self.mac = mac;
             self.dtb_mac_set = true;
         }
@@ -236,11 +286,12 @@ impl Bcm2711Genet {
     }
 
     fn mdio_read(&self, reg: u32) -> Option<u16> {
+        self.mdio_transaction(reg, MDIO_READ)
+    }
+
+    fn mdio_transaction(&self, reg: u32, op: u32) -> Option<u16> {
         let phy_id = self.phy_id? as u32;
-        let cmd = MDIO_START_BUSY
-            | MDIO_READ
-            | ((phy_id & 0x1F) << MDIO_PMD_SHIFT)
-            | ((reg & 0x1F) << MDIO_REG_SHIFT);
+        let cmd = op | ((phy_id & 0x1F) << MDIO_PMD_SHIFT) | ((reg & 0x1F) << MDIO_REG_SHIFT);
         let clock = crate::arch::timer::read_cntfrq();
         let deadline = crate::arch::timer::read_cntpct().saturating_add((clock / 500).max(1));
         while self.read32(MDIO_CMD) & MDIO_START_BUSY != 0 {
@@ -250,17 +301,48 @@ impl Bcm2711Genet {
             core::hint::spin_loop();
         }
         self.write32(MDIO_CMD, cmd);
+        self.write32(MDIO_CMD, cmd | MDIO_START_BUSY);
         let deadline = crate::arch::timer::read_cntpct().saturating_add((clock / 500).max(1));
         loop {
             let value = self.read32(MDIO_CMD);
             if value & MDIO_START_BUSY == 0 {
-                return (value & MDIO_READ_FAIL == 0).then_some(value as u16);
+                return (op & MDIO_READ == 0 || value & MDIO_READ_FAIL == 0)
+                    .then_some(value as u16);
             }
             if crate::arch::timer::read_cntpct() >= deadline {
                 return None;
             }
             core::hint::spin_loop();
         }
+    }
+
+    pub fn prepare_phy(&self) -> Result<(), NetError> {
+        let first = self.mdio_read(MII_PHY_ID1).ok_or(NetError::HardwareError)?;
+        let second = self.mdio_read(MII_PHY_ID2).ok_or(NetError::HardwareError)?;
+        if (first, second) == (0, 0) || (first, second) == (u16::MAX, u16::MAX) {
+            return Err(NetError::HardwareError);
+        }
+        let control = self.mdio_read(MII_BMCR).ok_or(NetError::HardwareError)?;
+        let active = (control & !(BMCR_POWER_DOWN | BMCR_ISOLATE)) | BMCR_AUTONEG;
+        if active != control {
+            self.mdio_transaction(
+                MII_BMCR,
+                MDIO_WRITE | u32::from(active | BMCR_RESTART_AUTONEG),
+            )
+            .ok_or(NetError::HardwareError)?;
+            let observed = self.mdio_read(MII_BMCR).ok_or(NetError::HardwareError)?;
+            if observed & (BMCR_AUTONEG | BMCR_POWER_DOWN | BMCR_ISOLATE) != BMCR_AUTONEG {
+                return Err(NetError::HardwareError);
+            }
+        }
+        klog!(
+            LogLevel::Info,
+            "genet",
+            "Clause-22 PHY ID {:04x}:{:04x}",
+            first,
+            second
+        );
+        Ok(())
     }
 
     fn negotiated_link(&self) -> Option<(u32, bool)> {
@@ -316,13 +398,63 @@ impl Bcm2711Genet {
         }
     }
 
-    pub fn free_rings(&mut self) {
-        self.write32(RDMA_OFF + DMA_CTRL_OFF, 0);
-        self.write32(TDMA_OFF + DMA_CTRL_OFF, 0);
-        self.write32(UMAC_CMD, 0);
-        crate::arch::dsb_sy();
-        for _ in 0..1000 {
+    fn wait_us(us: u64) {
+        let start = crate::arch::timer::read_cntpct();
+        let ticks = (crate::arch::timer::read_cntfrq() * us).div_ceil(1_000_000);
+        while crate::arch::timer::read_cntpct().wrapping_sub(start) < ticks {
             core::hint::spin_loop();
+        }
+    }
+
+    fn stop_dma(&self, dma: usize) -> bool {
+        self.write32(dma + DMA_CTRL_OFF, 0);
+        let start = crate::arch::timer::read_cntpct();
+        let timeout = (crate::arch::timer::read_cntfrq() / 100).max(1);
+        while self.read32(dma + DMA_STATUS_OFF) & DMA_DISABLED == 0 {
+            if crate::arch::timer::read_cntpct().wrapping_sub(start) >= timeout {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        crate::arch::dsb_sy();
+        true
+    }
+
+    fn configure_rx_filters(&self) {
+        let [_, _, _, a, b, c] = self.mac;
+        let addresses = [
+            [0xff; 6],                   // Ethernet broadcast, including DHCP
+            self.mac,                    // Unicast
+            [0x33, 0x33, 0, 0, 0, 1],    // IPv6 all-nodes
+            [0x33, 0x33, 0xff, a, b, c], // IPv6 EUI-64 solicited-node
+        ];
+        let mut enabled = 0;
+        for (index, [a, b, c, d, e, f]) in addresses.into_iter().enumerate() {
+            let addr = UMAC_MDF_ADDR + index * 8;
+            self.write32(addr, u16::from_be_bytes([a, b]) as u32);
+            self.write32(addr + 4, u32::from_be_bytes([c, d, e, f]));
+            enabled |= 1 << (MDF_FILTER_COUNT - index - 1);
+        }
+        self.write32(UMAC_MDF_CTRL, enabled);
+    }
+
+    pub fn free_rings(&mut self) {
+        self.write32(INTRL2_0_MASK_SET, DEFAULT_RING_IRQS);
+        if IRQ_BASE.load(Ordering::Relaxed) == self.base {
+            IRQ_LINE.store(u32::MAX, Ordering::Release);
+        }
+        self.write32(UMAC_CMD, 0);
+        let tx_stopped = self.stop_dma(TDMA_OFF);
+        let rx_stopped = self.stop_dma(RDMA_OFF);
+        self.initialized = false;
+        if !tx_stopped || !rx_stopped {
+            // Keep DMA-owned pages reserved if the engine did not stop.
+            klog!(
+                LogLevel::Error,
+                "genet",
+                "DMA stop timed out; retaining DMA buffers"
+            );
+            return;
         }
         for i in 0..RING_DESC_COUNT {
             if self.tx_bufs[i] != 0 {
@@ -338,12 +470,16 @@ impl Bcm2711Genet {
     }
 
     pub fn init(&mut self) -> Result<(), NetError> {
-        if self.phy_id.is_none() {
+        if self.phy_id.is_none()
+            || self.initialized
+            || self.rx_bufs.iter().any(|&p| p != 0)
+            || self.tx_bufs.iter().any(|&p| p != 0)
+        {
             return Err(NetError::HardwareError);
         }
         let rev = self.read32(SYS_REV_CTRL);
         let major = (rev >> 24) & 0x0F;
-        if major == 0 {
+        if !matches!(major, 6 | 7) {
             return Err(NetError::HardwareError);
         }
 
@@ -351,23 +487,17 @@ impl Bcm2711Genet {
         self.write32(INTRL2_0_CLEAR, 0xFFFF_FFFF);
         self.write32(INTRL2_0_MASK_SET + INTRL2_1_OFFSET, 0xFFFF_FFFF);
         self.write32(INTRL2_0_CLEAR + INTRL2_1_OFFSET, 0xFFFF_FFFF);
-        self.write32(RDMA_OFF + DMA_CTRL_OFF, 0);
-        self.write32(TDMA_OFF + DMA_CTRL_OFF, 0);
+        if !self.stop_dma(TDMA_OFF) || !self.stop_dma(RDMA_OFF) {
+            klog!(
+                LogLevel::Error,
+                "genet",
+                "Could not stop DMA before initialization"
+            );
+            return Err(NetError::HardwareError);
+        }
 
         self.write32(SYS_PORT_CTRL, 3);
-        self.write32(SYS_RBUF_FLUSH_CTRL, 1 << 1);
-        for _ in 0..1000 {
-            core::hint::spin_loop();
-        }
-        self.write32(SYS_RBUF_FLUSH_CTRL, 0);
-        self.write32(SYS_TBUF_FLUSH_CTRL, 0);
-
-        self.write32(UMAC_CMD, CMD_SW_RESET);
-        for _ in 0..1000 {
-            core::hint::spin_loop();
-        }
-        self.write32(UMAC_CMD, 0);
-
+        // Keep the address provisioned by boot firmware before resetting the MAC.
         if !self.dtb_mac_set {
             let mac0 = self.read32(UMAC_MAC0);
             let mac1 = self.read32(UMAC_MAC1);
@@ -383,6 +513,17 @@ impl Bcm2711Genet {
         if self.mac == [0; 6] || self.mac[0] & 1 != 0 {
             return Err(NetError::HardwareError);
         }
+        self.write32(SYS_RBUF_FLUSH_CTRL, 1 << 1);
+        Self::wait_us(10);
+        self.write32(SYS_RBUF_FLUSH_CTRL, 0);
+        Self::wait_us(10);
+        self.write32(UMAC_CMD, CMD_SW_RESET);
+        Self::wait_us(2);
+        self.write32(UMAC_CMD, 0);
+        self.write32(UMAC_TX_FLUSH, 1);
+        Self::wait_us(10);
+        self.write32(UMAC_TX_FLUSH, 0);
+
         // Always program UMAC_MAC0/MAC1 with the active MAC (from DTB or firmware)
         self.write32(
             UMAC_MAC0,
@@ -395,6 +536,8 @@ impl Bcm2711Genet {
             UMAC_MAC1,
             ((self.mac[4] as u32) << 8) | (self.mac[5] as u32),
         );
+
+        self.configure_rx_filters();
 
         // The RX path consumes raw Ethernet frames without alignment or status prefix.
         let rbuf = self.read32(RBUF_CTRL) & !(RBUF_64B_EN | RBUF_ALIGN_2B);
@@ -423,8 +566,9 @@ impl Bcm2711Genet {
             );
         }
 
-        self.write32(RDMA_OFF + DMA_CTRL_OFF, 0);
-        self.write32(TDMA_OFF + DMA_CTRL_OFF, 0);
+        self.write32(RDMA_OFF + DMA_SCB_BURST_OFF, BCM2711_SCB_BURST);
+        self.write32(TDMA_OFF + DMA_SCB_BURST_OFF, BCM2711_SCB_BURST);
+        self.write32(RDMA_OFF + DMA_RING_CFG_OFF + 0x6C, 0); // Default RX ring timeout.
 
         for i in 0..RING_DESC_COUNT {
             let desc = GenetDmaDesc {
@@ -439,6 +583,10 @@ impl Bcm2711Genet {
         let r_off = Self::rdma_ring_off();
         let ring_words_end = (RING_DESC_COUNT as u32) * 3 - 1;
         self.write32(r_off + RDMA_WRITE_PTR, 0);
+        // The ring pointers and bounds are split into low and high words.
+        for offset in [0x04, 0x18, 0x20, 0x30] {
+            self.write32(r_off + offset, 0);
+        }
         self.write32(r_off + RDMA_READ_PTR, 0);
         self.write32(r_off + RDMA_PROD_INDEX, 0);
         self.write32(r_off + RDMA_CONS_INDEX, 0);
@@ -453,6 +601,10 @@ impl Bcm2711Genet {
 
         let t_off = Self::tdma_ring_off();
         self.write32(t_off + TDMA_READ_PTR, 0);
+        // The ring pointers and bounds are split into low and high words.
+        for offset in [0x04, 0x18, 0x20, 0x30] {
+            self.write32(t_off + offset, 0);
+        }
         self.write32(t_off + TDMA_WRITE_PTR, 0);
         self.write32(t_off + TDMA_CONS_INDEX, 0);
         self.write32(t_off + TDMA_PROD_INDEX, 0);
@@ -560,7 +712,7 @@ impl NetDevice for Bcm2711Genet {
         let idx = (self.rx_cons_idx as usize) % RING_DESC_COUNT;
         let desc = self.read_desc(RDMA_OFF + idx * 12);
         let len = ((desc.length_status >> DMA_LEN_SHIFT) & 0x0FFF) as usize;
-        let rx_err = (desc.length_status & 0x3F) != 0;
+        let rx_err = (desc.length_status & DMA_RX_ERROR_MASK) != 0;
         let single_pkt = (desc.length_status & (DMA_SOP | DMA_EOP)) == (DMA_SOP | DMA_EOP);
 
         let copy_len = if !rx_err && single_pkt && (14..=1536).contains(&len) && len <= out.len() {
@@ -631,7 +783,7 @@ pub fn self_test_mock() -> Result<(), NetError> {
         return Err(NetError::HardwareError);
     }
 
-    let mut mock_mmio = vec![0u8; 0x5400];
+    let mut mock_mmio = vec![0u32; 0x5400 / 4];
     let base = mock_mmio.as_mut_ptr() as usize;
 
     let mut genet = Bcm2711Genet::new(base);
@@ -647,6 +799,8 @@ pub fn self_test_mock() -> Result<(), NetError> {
     // Populate GENET v5 revision & simulate DTB MAC address + simulated TX/RX ring
     unsafe {
         write_volatile((base + SYS_REV_CTRL) as *mut u32, 0x0600_0000);
+        write_volatile((base + RDMA_OFF + DMA_STATUS_OFF) as *mut u32, DMA_DISABLED);
+        write_volatile((base + TDMA_OFF + DMA_STATUS_OFF) as *mut u32, DMA_DISABLED);
     }
     let test_mac = [0xDC, 0xA6, 0x32, 0x11, 0x22, 0x33];
     genet.set_mac_addr(test_mac);
@@ -663,7 +817,20 @@ pub fn self_test_mock() -> Result<(), NetError> {
     // Check UMAC_MAC0/MAC1 registers were programmed
     let mac0 = unsafe { read_volatile((base + UMAC_MAC0) as *const u32) };
     let mac1 = unsafe { read_volatile((base + UMAC_MAC1) as *const u32) };
-    if mac0 != 0xDCA6_3211 || mac1 != 0x2233 {
+    if mac0 != 0xDCA6_3211
+        || mac1 != 0x2233
+        || genet.read32(UMAC_MDF_CTRL) != 0x1E000
+        || genet.read32(UMAC_MDF_ADDR + 4) != 0xFFFF_FFFF
+        || genet.read32(RDMA_OFF + DMA_SCB_BURST_OFF) != BCM2711_SCB_BURST
+        || genet.read32(TDMA_OFF + DMA_SCB_BURST_OFF) != BCM2711_SCB_BURST
+    {
+        genet.free_rings();
+        return Err(NetError::HardwareError);
+    }
+
+    genet.write32(INTRL2_0_STAT, DEFAULT_RING_IRQS | (1 << 23));
+    clear_completion_irq(base);
+    if genet.read32(INTRL2_0_CLEAR) != DEFAULT_RING_IRQS {
         genet.free_rings();
         return Err(NetError::HardwareError);
     }
@@ -748,7 +915,7 @@ pub fn self_test_mock() -> Result<(), NetError> {
     genet.write_desc(
         RDMA_OFF + 24,
         GenetDmaDesc {
-            length_status: (64u32 << DMA_LEN_SHIFT) | DMA_SOP | DMA_EOP,
+            length_status: (64u32 << DMA_LEN_SHIFT) | DMA_SOP | DMA_EOP | (1 << 5),
             address_lo: rx_pa2 as u32,
             address_hi: (rx_pa2 >> 32) as u32,
         },

@@ -55,6 +55,13 @@ fn genet_dtb() -> Vec<u8> {
         &cells(&[0, 0x1000, 0x10000]),
     );
     append_property(&mut structure, &mut strings, "phy-handle", &cells(&[0x44]));
+    append_property(&mut structure, &mut strings, "phy-mode", b"rgmii-rxid\0");
+    append_property(
+        &mut structure,
+        &mut strings,
+        "interrupts",
+        &cells(&[0, 157, 4, 0, 158, 4]),
+    );
 
     append_word(&mut structure, 1);
     append_name(&mut structure, "mdio");
@@ -106,4 +113,6 @@ fn resolves_genet_phy_address_through_device_tree_phandle() {
     assert_eq!(info.genet_base, Some(0x1000));
     assert_eq!(info.genet_size, 0x10000);
     assert_eq!(info.genet_phy_addr, Some(5));
+    assert!(info.genet_rxid);
+    assert_eq!(info.genet_irq, Some(189));
 }

@@ -158,7 +158,7 @@ extern "C" fn rust_exception_handler(frame: &mut TrapFrame, vec_id: u64) -> usiz
                 crate::arch::timer::handle_irq();
             } else if intid == crate::drivers::gicv2::SGI_RESCHED_IRQ {
                 force_resched = true;
-            } else {
+            } else if !crate::drivers::net::genet::handle_irq(intid) {
                 klog!(LogLevel::Warn, "irq", "Unhandled GIC INTID {}", intid);
             }
             crate::drivers::gicv2::end_of_irq(iar);
