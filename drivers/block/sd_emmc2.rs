@@ -55,10 +55,18 @@ const INT_DATA_DONE: u32 = 1 << 1;
 const INT_WRITE_RDY: u32 = 1 << 4;
 const INT_READ_RDY: u32 = 1 << 5;
 const INT_ERR: u32 = 1 << 15;
-const INT_ERROR_DETAIL: u32 = 0xFFFF_0000;
-const INT_COMMAND_ERRORS: u32 = (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19);
-const INT_DATA_ERRORS: u32 = (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25);
-const INT_ERROR_MASK: u32 = INT_ERR | INT_ERROR_DETAIL;
+const INT_COMMAND_TIMEOUT: u32 = 1 << 16;
+const INT_DATA_TIMEOUT: u32 = 1 << 20;
+const INT_TUNING_ERROR: u32 = 1 << 26;
+const INT_COMMAND_ERRORS: u32 = INT_COMMAND_TIMEOUT | (1 << 17) | (1 << 18) | (1 << 19);
+const INT_DATA_ERRORS: u32 =
+    INT_DATA_TIMEOUT | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25) | INT_TUNING_ERROR;
+const INT_ERROR_DETAIL_MASK: u32 = INT_COMMAND_ERRORS | INT_DATA_ERRORS;
+const INT_ERROR_MASK: u32 = INT_ERR | INT_ERROR_DETAIL_MASK;
+const INT_STATUS_MASK: u32 =
+    INT_CMD_DONE | INT_DATA_DONE | INT_WRITE_RDY | INT_READ_RDY | INT_ERROR_DETAIL_MASK;
+const CONTROL1_RESET_CMD: u32 = 1 << 25;
+const CONTROL1_RESET_DATA: u32 = 1 << 26;
 
 pub trait EmmcBus: Send {
     fn read_reg(&self, off: usize) -> u32;
@@ -124,10 +132,47 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
         self.bus.write_reg(off, val)
     }
 
+    fn clear_pending_status(&mut self) {
+        let pending = self.read_reg(EMMC_INTERRUPT) & INT_STATUS_MASK;
+        if pending != 0 {
+            self.write_reg(EMMC_INTERRUPT, pending);
+        }
+    }
+
+    fn acknowledge_error_status(&mut self, status: u32) {
+        let details = status & INT_ERROR_DETAIL_MASK;
+        if details != 0 {
+            // The error summary bit is read-only; clearing its detail clears the summary.
+            self.write_reg(EMMC_INTERRUPT, details);
+        }
+    }
+
     /// Clear stale command/data status and wait for both inhibit bits to clear.
     /// Recovery is bounded: a stuck controller returns an error rather than hanging.
     fn recover_data_path(&mut self) -> Result<(), BlockError> {
-        self.write_reg(EMMC_INTERRUPT, 0xFFFF_FFFF);
+        self.clear_pending_status();
+        let inhibit = self.read_reg(EMMC_STATUS) & 0x3;
+        if inhibit != 0 {
+            let reset = (if inhibit & 0x1 != 0 {
+                CONTROL1_RESET_CMD
+            } else {
+                0
+            }) | (if inhibit & 0x2 != 0 {
+                CONTROL1_RESET_DATA
+            } else {
+                0
+            });
+            let ctl1 = self.read_reg(EMMC_CONTROL1);
+            self.write_reg(EMMC_CONTROL1, ctl1 | reset);
+            let mut timeout = 100_000u32;
+            while self.read_reg(EMMC_CONTROL1) & reset != 0 {
+                if timeout == 0 {
+                    return Err(BlockError::NotReady);
+                }
+                timeout -= 1;
+                core::hint::spin_loop();
+            }
+        }
         let mut timeout = 1_000_000u32;
         while self.read_reg(EMMC_STATUS) & 0x3 != 0 {
             if timeout == 0 {
@@ -142,8 +187,7 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
     fn check_error_status(&mut self) -> Result<(), BlockError> {
         let status = self.read_reg(EMMC_INTERRUPT);
         if status & INT_ERROR_MASK != 0 {
-            // W1C: acknowledge only the observed error bits, not unrelated status.
-            self.write_reg(EMMC_INTERRUPT, status & INT_ERROR_MASK);
+            self.acknowledge_error_status(status);
             return Err(BlockError::IoError);
         }
         Ok(())
@@ -164,7 +208,7 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
             timeout -= 1;
             core::hint::spin_loop();
         }
-        self.write_reg(EMMC_INTERRUPT, 0xFFFF_FFFF);
+        self.clear_pending_status();
         self.write_reg(EMMC_ARG1, arg);
         self.write_reg(EMMC_CMDTM, cmd);
 
@@ -172,7 +216,7 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
         loop {
             let irpt = self.read_reg(EMMC_INTERRUPT);
             if (irpt & INT_ERROR_MASK) != 0 {
-                self.write_reg(EMMC_INTERRUPT, irpt & INT_ERROR_MASK);
+                self.acknowledge_error_status(irpt);
                 return Err(BlockError::IoError);
             }
             if (irpt & INT_CMD_DONE) != 0 {
@@ -196,7 +240,7 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
         loop {
             let irpt = self.read_reg(EMMC_INTERRUPT);
             if (irpt & INT_ERROR_MASK) != 0 {
-                self.write_reg(EMMC_INTERRUPT, irpt & INT_ERROR_MASK);
+                self.acknowledge_error_status(irpt);
                 return Err(BlockError::IoError);
             }
             if (irpt & bit) != 0 {
@@ -425,6 +469,7 @@ pub fn self_test_mock() -> Result<u64, BlockError> {
     struct MockState {
         arg1: u32,
         ctl1: u32,
+        status: u32,
         irpt: u32,
         resp: [u32; 4],
         active_lba: usize,
@@ -440,9 +485,16 @@ pub fn self_test_mock() -> Result<u64, BlockError> {
             let mut st = self.state.borrow_mut();
             match off {
                 EMMC_SLOTISR_VER => 0x0003_0000,
-                EMMC_STATUS => 0,
+                EMMC_STATUS => st.status,
                 EMMC_CONTROL1 => st.ctl1 & !(1 << 24),
-                EMMC_INTERRUPT => st.irpt,
+                EMMC_INTERRUPT => {
+                    st.irpt
+                        | if st.irpt & INT_ERROR_DETAIL_MASK != 0 {
+                            INT_ERR
+                        } else {
+                            0
+                        }
+                }
                 EMMC_RESP0 => st.resp[0],
                 EMMC_RESP1 => st.resp[1],
                 EMMC_RESP2 => st.resp[2],
@@ -456,14 +508,23 @@ pub fn self_test_mock() -> Result<u64, BlockError> {
             match off {
                 EMMC_ARG1 => st.arg1 = val,
                 EMMC_CONTROL1 => {
-                    st.ctl1 = (val & !(1 << 24)) | (1 << 1); // CLK_STABLE=1, reset self-cleared
+                    if val & CONTROL1_RESET_CMD != 0 {
+                        st.status &= !0x1;
+                    }
+                    if val & CONTROL1_RESET_DATA != 0 {
+                        st.status &= !0x2;
+                    }
+                    // CLK_STABLE=1, reset self-cleared.
+                    st.ctl1 =
+                        (val & !(1 << 24 | CONTROL1_RESET_CMD | CONTROL1_RESET_DATA)) | (1 << 1);
                 }
-                EMMC_INTERRUPT => st.irpt &= !val,
+                EMMC_INTERRUPT => st.irpt &= !(val & INT_STATUS_MASK),
                 EMMC_CMDTM => {
                     let cmd = (val >> 24) & 0x3F;
                     if st.inject_err_next && (cmd == 17 || cmd == 24) {
                         st.inject_err_next = false;
-                        st.irpt |= INT_ERR;
+                        st.irpt |= INT_COMMAND_TIMEOUT;
+                        st.status |= 0x1;
                         return;
                     }
                     let checks = val & (CMD_CRC_CHECK | CMD_INDEX_CHECK);
@@ -534,6 +595,7 @@ pub fn self_test_mock() -> Result<u64, BlockError> {
         state: RefCell::new(MockState {
             arg1: 0,
             ctl1: 0,
+            status: 0,
             irpt: 0,
             resp: [0; 4],
             active_lba: 0,

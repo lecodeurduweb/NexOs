@@ -26,6 +26,15 @@ python3 tests/run_all.py
 5. `scripts/test_stage11_net.py` : échange réel VM↔Hôte sur TAP (`10.77.0.1` ↔ `10.77.0.2`), ping bidirectionnel, DNS UDP/53, TCP Echo `:7070`, `RST :9999`, PCAP `29` paquets.
 6. `scripts/test_stage13_web.py` : provisioning premier démarrage par jeton CSPRNG (`/api/v1/setup`), **zéro mot de passe codé en dur**, HTML SPA (`GET /`), HTTP/1.1 `:80` + HTTPS **TLS 1.3** `:443` (`TLS_CHACHA20_POLY1305_SHA256`), `/api/v1/*`, et persistance à froid `/disk/NEXUSERS.DB` après redémarrage QEMU.
 
+### Validation hôte SD/eMMC (tests exécutés)
+
+```bash
+cargo test --manifest-path host-tests/Cargo.toml --target x86_64-unknown-linux-gnu
+rustfmt --edition 2021 --check host-tests/tests/sd_emmc2.rs drivers/block/sd_emmc2.rs
+```
+
+Résultat final : **32 tests réussis, 0 échec** avec Cargo (7 tests unitaires, 13 crypto, 1 DTB/PHY, 6 format NXM et 5 SD/eMMC); `rustfmt --check` réussit. Les tests SD/eMMC incluent le vrai module pilote et un bus de registres hôte simulé; ils couvrent les bornes LBA et les chemins de récupération CMD/DAT. Ils ne valident ni la chronologie MMIO réelle, ni les signaux SD, ni un support physique. Aucun Raspberry Pi 4 ni carte microSD physique n'a été testé.
+
 ## 3. Limites d'environnement
 
 Le test TAP nécessite `CAP_NET_ADMIN` pour créer `nexostap0`. Si cette capacité est absente, `scripts/test_stage11_net.py` termine explicitement en `SKIP` avec le détail hôte. Cela ne constitue pas une validation du chemin bidirectionnel hôte↔QEMU.
