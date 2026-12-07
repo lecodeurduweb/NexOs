@@ -791,7 +791,7 @@ pub fn init_and_enable(
     }
 
     if let Some(genet) = dtb.genet_base {
-        identity_map_range(l0_paddr, genet, 0x10000, MemAttr::DeviceMmio)?;
+        identity_map_range(l0_paddr, genet, dtb.genet_size, MemAttr::DeviceMmio)?;
     }
     if let Some(emmc2) = dtb.emmc2_base {
         identity_map_range(l0_paddr, emmc2, 0x1000, MemAttr::DeviceMmio)?;

@@ -12,7 +12,7 @@
 use alloc::vec;
 use core::ptr::{read_volatile, write_volatile};
 
-use crate::drivers::net::{NetDevice, NetError};
+use crate::drivers::net::{NetDevice, NetError, RxOutcome};
 use crate::klog;
 use crate::log::LogLevel;
 use crate::memory::phys;
@@ -31,6 +31,14 @@ const INTRL2_0_CLEAR: usize = 0x208;
 const INTRL2_0_MASK_STATUS: usize = 0x20C;
 const INTRL2_0_MASK_SET: usize = 0x210;
 const INTRL2_0_MASK_CLEAR: usize = 0x214;
+const INTRL2_1_OFFSET: usize = 0x40;
+const RBUF_CTRL: usize = 0x300;
+const RBUF_64B_EN: u32 = 1 << 0;
+const RBUF_ALIGN_2B: u32 = 1 << 1;
+const OOB_LINK: u32 = 1 << 4;
+const OOB_DISABLE: u32 = 1 << 5;
+const RGMII_MODE_EN: u32 = 1 << 6;
+const ID_MODE_DIS: u32 = 1 << 16;
 
 const UMAC_CMD: usize = 0x808;
 const UMAC_MAC0: usize = 0x80C;
@@ -80,14 +88,17 @@ const CMD_RX_EN: u32 = 1 << 1;
 const CMD_SPEED_10: u32 = 0 << 2;
 const CMD_SPEED_100: u32 = 1 << 2;
 const CMD_SPEED_1000: u32 = 2 << 2;
+const CMD_HALF_DUPLEX: u32 = 1 << 10;
 const CMD_SW_RESET: u32 = 1 << 13;
 
 // MDIO_CMD bits & MII registers
 const MDIO_START_BUSY: u32 = 1 << 29;
+const MDIO_READ_FAIL: u32 = 1 << 28;
 const MDIO_READ: u32 = 1 << 27;
 const MDIO_PMD_SHIFT: u32 = 21;
 const MDIO_REG_SHIFT: u32 = 16;
 const MII_BMSR: u32 = 1;
+const BMSR_NEGOTIATED_LINK: u16 = (1 << 2) | (1 << 5);
 const MII_ADVERTISE: u32 = 4;
 const MII_LPA: u32 = 5;
 const MII_CTRL1000: u32 = 9;
@@ -116,6 +127,7 @@ pub struct Bcm2711Genet {
     initialized: bool,
     tx_prod_idx: u32,
     rx_cons_idx: u32,
+    rx_dropped: u64,
     tx_bufs: [u64; RING_DESC_COUNT],
     rx_bufs: [u64; RING_DESC_COUNT],
 }
@@ -130,6 +142,7 @@ impl Bcm2711Genet {
             initialized: false,
             tx_prod_idx: 0,
             rx_cons_idx: 0,
+            rx_dropped: 0,
             tx_bufs: [0; RING_DESC_COUNT],
             rx_bufs: [0; RING_DESC_COUNT],
         }
@@ -177,9 +190,9 @@ impl Bcm2711Genet {
     }
 
     fn write_desc(&self, off: usize, desc: GenetDmaDesc) {
-        self.write32(off, desc.length_status);
         self.write32(off + 4, desc.address_lo);
         self.write32(off + 8, desc.address_hi);
+        self.write32(off, desc.length_status);
     }
 
     fn transmit_frame(&mut self, frame: &[u8]) -> Result<(), NetError> {
@@ -228,48 +241,62 @@ impl Bcm2711Genet {
             | MDIO_READ
             | ((phy_id & 0x1F) << MDIO_PMD_SHIFT)
             | ((reg & 0x1F) << MDIO_REG_SHIFT);
-        self.write32(MDIO_CMD, cmd);
-        for _ in 0..10_000 {
-            let v = self.read32(MDIO_CMD);
-            if (v & MDIO_START_BUSY) == 0 {
-                return Some((v & 0xFFFF) as u16);
+        let clock = crate::arch::timer::read_cntfrq();
+        let deadline = crate::arch::timer::read_cntpct().saturating_add((clock / 500).max(1));
+        while self.read32(MDIO_CMD) & MDIO_START_BUSY != 0 {
+            if crate::arch::timer::read_cntpct() >= deadline {
+                return None;
             }
             core::hint::spin_loop();
         }
-        None
+        self.write32(MDIO_CMD, cmd);
+        let deadline = crate::arch::timer::read_cntpct().saturating_add((clock / 500).max(1));
+        loop {
+            let value = self.read32(MDIO_CMD);
+            if value & MDIO_START_BUSY == 0 {
+                return (value & MDIO_READ_FAIL == 0).then_some(value as u16);
+            }
+            if crate::arch::timer::read_cntpct() >= deadline {
+                return None;
+            }
+            core::hint::spin_loop();
+        }
     }
 
-    pub fn link_speed_mbps(&self) -> u32 {
+    fn negotiated_link(&self) -> Option<(u32, bool)> {
         let _ = self.mdio_read(MII_BMSR);
-        let Some(bmsr) = self.mdio_read(MII_BMSR) else {
-            return 0;
-        };
-        if (bmsr & (1 << 2)) == 0 {
-            return 0;
+        let status = self.mdio_read(MII_BMSR)?;
+        if status & BMSR_NEGOTIATED_LINK != BMSR_NEGOTIATED_LINK {
+            return None;
         }
-        let (Some(advertise), Some(lpa), Some(ctrl1000), Some(stat1000)) = (
-            self.mdio_read(MII_ADVERTISE),
-            self.mdio_read(MII_LPA),
-            self.mdio_read(MII_CTRL1000),
-            self.mdio_read(MII_STAT1000),
-        ) else {
-            return 0;
-        };
-        negotiated_speed_mbps(advertise, lpa, ctrl1000, stat1000)
+        negotiated_mode(
+            self.mdio_read(MII_ADVERTISE)?,
+            self.mdio_read(MII_LPA)?,
+            self.mdio_read(MII_CTRL1000)?,
+            self.mdio_read(MII_STAT1000)?,
+        )
     }
 
     fn configure_link(&self) -> bool {
-        let speed_bits = match self.link_speed_mbps() {
-            10 => CMD_SPEED_10,
-            100 => CMD_SPEED_100,
-            1000 => CMD_SPEED_1000,
-            _ => {
-                self.write32(UMAC_CMD, 0);
-                return false;
+        let mode = self.negotiated_link();
+        let oob = self.read32(EXT_RGMII_OOB_CTRL);
+        if let Some((speed, full_duplex)) = mode {
+            let duplex = if full_duplex { 0 } else { CMD_HALF_DUPLEX };
+            let command = speed | duplex | CMD_TX_EN | CMD_RX_EN;
+            if command != self.read32(UMAC_CMD) {
+                self.write32(UMAC_CMD, command);
             }
-        };
-        self.write32(UMAC_CMD, speed_bits | CMD_TX_EN | CMD_RX_EN);
-        true
+            if oob & OOB_LINK == 0 {
+                self.write32(EXT_RGMII_OOB_CTRL, oob | OOB_LINK);
+            }
+            true
+        } else {
+            if oob & OOB_LINK != 0 {
+                self.write32(EXT_RGMII_OOB_CTRL, oob & !OOB_LINK);
+                self.write32(UMAC_CMD, 0);
+            }
+            false
+        }
     }
 
     pub fn free_rings(&mut self) {
@@ -305,6 +332,10 @@ impl Bcm2711Genet {
 
         self.write32(INTRL2_0_MASK_SET, 0xFFFF_FFFF);
         self.write32(INTRL2_0_CLEAR, 0xFFFF_FFFF);
+        self.write32(INTRL2_0_MASK_SET + INTRL2_1_OFFSET, 0xFFFF_FFFF);
+        self.write32(INTRL2_0_CLEAR + INTRL2_1_OFFSET, 0xFFFF_FFFF);
+        self.write32(RDMA_OFF + DMA_CTRL_OFF, 0);
+        self.write32(TDMA_OFF + DMA_CTRL_OFF, 0);
 
         self.write32(SYS_PORT_CTRL, 3);
         self.write32(SYS_RBUF_FLUSH_CTRL, 1 << 1);
@@ -348,6 +379,9 @@ impl Bcm2711Genet {
             ((self.mac[4] as u32) << 8) | (self.mac[5] as u32),
         );
 
+        // The RX path consumes raw Ethernet frames without alignment or status prefix.
+        let rbuf = self.read32(RBUF_CTRL) & !(RBUF_64B_EN | RBUF_ALIGN_2B);
+        self.write32(RBUF_CTRL, rbuf);
         self.write32(UMAC_MAX_FRAME_LEN, 1536);
         self.write32(UMAC_MIB_CTRL, 0x7);
         self.write32(UMAC_MIB_CTRL, 0);
@@ -423,9 +457,10 @@ impl Bcm2711Genet {
         self.write32(TDMA_OFF + DMA_CTRL_OFF, (1 << (DEFAULT_RING_IDX + 1)) | 1);
 
         let oob = self.read32(EXT_RGMII_OOB_CTRL);
-        self.write32(EXT_RGMII_OOB_CTRL, oob | (1 << 4) | (1 << 6));
-
-        let speed = self.link_speed_mbps();
+        self.write32(
+            EXT_RGMII_OOB_CTRL,
+            (oob & !(OOB_DISABLE | ID_MODE_DIS | OOB_LINK)) | RGMII_MODE_EN,
+        );
         let link_up = self.configure_link();
 
         let phy_bmsr = self.mdio_read(MII_BMSR).unwrap_or(0);
@@ -434,7 +469,7 @@ impl Bcm2711Genet {
         klog!(
             LogLevel::Info,
             "genet",
-            "BCM2711 GENET v5 initialized at {:#x} rev={:#x} PHY={:?} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} BMSR={:#06x} speed={}Mbps link={} [NON TESTÉ SUR MATÉRIEL]",
+            "BCM2711 GENET v5 initialized at {:#x} rev={:#x} PHY={:?} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} BMSR={:#06x} negotiated_link={} [NON TESTÉ SUR MATÉRIEL]",
             self.base,
             rev,
             self.phy_id,
@@ -445,7 +480,6 @@ impl Bcm2711Genet {
             self.mac[4],
             self.mac[5],
             phy_bmsr,
-            speed,
             link_up
         );
         Ok(())
@@ -482,84 +516,100 @@ impl NetDevice for Bcm2711Genet {
     }
 
     fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize> {
-        if !self.initialized {
-            return None;
-        }
-        let r_off = Self::rdma_ring_off();
         for _ in 0..RING_DESC_COUNT {
-            let prod = self.read32(r_off + RDMA_PROD_INDEX) & 0xFFFF;
-            if prod == (self.rx_cons_idx & 0xFFFF) {
-                return None;
-            }
-
-            let idx = (self.rx_cons_idx as usize) % RING_DESC_COUNT;
-            let desc = self.read_desc(RDMA_OFF + idx * 12);
-            let len = ((desc.length_status >> DMA_LEN_SHIFT) & 0x0FFF) as usize;
-            let rx_err = (desc.length_status & 0x3F) != 0;
-            let single_pkt =
-                (desc.length_status & (DMA_SOP | DMA_EOP)) == (DMA_SOP | DMA_EOP);
-
-            let copy_len = if !rx_err && single_pkt && len > 0 && len <= 1536 {
-                crate::arch::mmu::dcache_invalidate_range(
-                    self.rx_bufs[idx] as usize,
-                    len.min(RX_BUF_SIZE as usize),
-                );
-                let n = len.min(out.len());
-                if n > 0 {
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            self.rx_bufs[idx] as *const u8,
-                            out.as_mut_ptr(),
-                            n,
-                        );
-                    }
-                }
-                n
-            } else {
-                0
-            };
-
-            let reset = GenetDmaDesc {
-                length_status: RX_BUF_SIZE << DMA_LEN_SHIFT,
-                address_lo: self.rx_bufs[idx] as u32,
-                address_hi: (self.rx_bufs[idx] >> 32) as u32,
-            };
-            self.write_desc(RDMA_OFF + idx * 12, reset);
-            crate::arch::dsb_sy();
-
-            self.rx_cons_idx = (self.rx_cons_idx + 1) & 0xFFFF;
-            self.write32(r_off + RDMA_CONS_INDEX, self.rx_cons_idx);
-            if copy_len > 0 {
-                return Some(copy_len);
+            match self.receive(out) {
+                RxOutcome::Frame(len) => return Some(len),
+                RxOutcome::Dropped => continue,
+                _ => return None,
             }
         }
         None
     }
+
+    fn receive(&mut self, out: &mut [u8]) -> RxOutcome {
+        if !self.initialized {
+            return RxOutcome::Fault(NetError::NotInitialized);
+        }
+        let r_off = Self::rdma_ring_off();
+        let prod = self.read32(r_off + RDMA_PROD_INDEX) & 0xFFFF;
+        if prod == (self.rx_cons_idx & 0xFFFF) {
+            return RxOutcome::Empty;
+        }
+
+        if (prod as u16).wrapping_sub(self.rx_cons_idx as u16) as usize > RING_DESC_COUNT {
+            return RxOutcome::Fault(NetError::HardwareError);
+        }
+        crate::arch::dsb_sy();
+        let idx = (self.rx_cons_idx as usize) % RING_DESC_COUNT;
+        let desc = self.read_desc(RDMA_OFF + idx * 12);
+        let len = ((desc.length_status >> DMA_LEN_SHIFT) & 0x0FFF) as usize;
+        let rx_err = (desc.length_status & 0x3F) != 0;
+        let single_pkt = (desc.length_status & (DMA_SOP | DMA_EOP)) == (DMA_SOP | DMA_EOP);
+
+        let copy_len = if !rx_err && single_pkt && (14..=1536).contains(&len) && len <= out.len() {
+            crate::arch::mmu::dcache_invalidate_range(
+                self.rx_bufs[idx] as usize,
+                len.min(RX_BUF_SIZE as usize),
+            );
+            let n = len.min(out.len());
+            if n > 0 {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.rx_bufs[idx] as *const u8,
+                        out.as_mut_ptr(),
+                        n,
+                    );
+                }
+            }
+            n
+        } else {
+            0
+        };
+
+        let reset = GenetDmaDesc {
+            length_status: RX_BUF_SIZE << DMA_LEN_SHIFT,
+            address_lo: self.rx_bufs[idx] as u32,
+            address_hi: (self.rx_bufs[idx] >> 32) as u32,
+        };
+        self.write_desc(RDMA_OFF + idx * 12, reset);
+        crate::arch::dsb_sy();
+
+        self.rx_cons_idx = (self.rx_cons_idx + 1) & 0xFFFF;
+        self.write32(r_off + RDMA_CONS_INDEX, self.rx_cons_idx);
+        if copy_len > 0 {
+            return RxOutcome::Frame(copy_len);
+        }
+        self.rx_dropped = self.rx_dropped.saturating_add(1);
+        RxOutcome::Dropped
+    }
 }
 
-fn negotiated_speed_mbps(advertise: u16, lpa: u16, ctrl1000: u16, stat1000: u16) -> u32 {
-    if ((ctrl1000 & (1 << 9)) != 0 && (stat1000 & (1 << 11)) != 0)
-        || ((ctrl1000 & (1 << 8)) != 0 && (stat1000 & (1 << 10)) != 0)
-    {
-        return 1000;
+fn negotiated_mode(advertise: u16, lpa: u16, ctrl1000: u16, stat1000: u16) -> Option<(u32, bool)> {
+    if ctrl1000 & (1 << 9) != 0 && stat1000 & (1 << 11) != 0 {
+        return Some((CMD_SPEED_1000, true));
+    }
+    if ctrl1000 & (1 << 8) != 0 && stat1000 & (1 << 10) != 0 {
+        return Some((CMD_SPEED_1000, false));
     }
     let common = advertise & lpa;
-    if (common & ((1 << 8) | (1 << 7))) != 0 {
-        100
-    } else if (common & ((1 << 6) | (1 << 5))) != 0 {
-        10
-    } else {
-        0
-    }
+    [
+        (8, CMD_SPEED_100, true),
+        (7, CMD_SPEED_100, false),
+        (6, CMD_SPEED_10, true),
+        (5, CMD_SPEED_10, false),
+    ]
+    .into_iter()
+    .find_map(|(bit, speed, full)| (common & (1 << bit) != 0).then_some((speed, full)))
 }
 
 /// Deterministic MMIO ring & MAC self-test for `Bcm2711Genet` (runs in QEMU without Pi 4 HW).
 pub fn self_test_mock() -> Result<(), NetError> {
     if core::mem::size_of::<GenetDmaDesc>() != 12
-        || negotiated_speed_mbps(1 << 8, 0, 1 << 9, 1 << 11) != 1000
-        || negotiated_speed_mbps((1 << 8) | (1 << 5), (1 << 8) | (1 << 5), 0, 0) != 100
-        || negotiated_speed_mbps(1 << 6, 1 << 6, 0, 0) != 10
-        || negotiated_speed_mbps(0, 0, 0, 0) != 0
+        || negotiated_mode(1 << 8, 0, 1 << 9, 1 << 11) != Some((CMD_SPEED_1000, true))
+        || negotiated_mode((1 << 8) | (1 << 5), (1 << 8) | (1 << 5), 0, 0)
+            != Some((CMD_SPEED_100, true))
+        || negotiated_mode(1 << 5, 1 << 5, 0, 0) != Some((CMD_SPEED_10, false))
+        || negotiated_mode(0, 0, 0, 0).is_some()
     {
         return Err(NetError::HardwareError);
     }
@@ -608,7 +658,9 @@ pub fn self_test_mock() -> Result<(), NetError> {
         return Err(NetError::HardwareError);
     }
     genet.transmit_frame(&tx_pkt)?;
-    let prod = unsafe { read_volatile((base + Bcm2711Genet::tdma_ring_off() + TDMA_PROD_INDEX) as *const u32) };
+    let prod = unsafe {
+        read_volatile((base + Bcm2711Genet::tdma_ring_off() + TDMA_PROD_INDEX) as *const u32)
+    };
     if prod != 1 {
         genet.free_rings();
         return Err(NetError::HardwareError);
@@ -653,7 +705,9 @@ pub fn self_test_mock() -> Result<(), NetError> {
     }
 
     let mut rx_out = [0u8; 128];
-    let n = genet.recv_frame(&mut rx_out).ok_or(NetError::HardwareError)?;
+    let n = genet
+        .recv_frame(&mut rx_out)
+        .ok_or(NetError::HardwareError)?;
     if n != 64 || rx_out[..64] != tx_pkt {
         genet.free_rings();
         return Err(NetError::HardwareError);
@@ -688,7 +742,9 @@ pub fn self_test_mock() -> Result<(), NetError> {
             3,
         );
     }
-    let n = genet.recv_frame(&mut rx_out).ok_or(NetError::HardwareError)?;
+    let n = genet
+        .recv_frame(&mut rx_out)
+        .ok_or(NetError::HardwareError)?;
     if n != 64 || rx_out[..64] != tx_pkt || genet.recv_frame(&mut rx_out).is_some() {
         genet.free_rings();
         return Err(NetError::HardwareError);

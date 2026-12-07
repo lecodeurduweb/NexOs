@@ -104,5 +104,6 @@ fn resolves_genet_phy_address_through_device_tree_phandle() {
     let mut bytes = genet_dtb();
     let info = dtb::parse(bytes.as_mut_ptr() as usize).unwrap();
     assert_eq!(info.genet_base, Some(0x1000));
+    assert_eq!(info.genet_size, 0x10000);
     assert_eq!(info.genet_phy_addr, Some(5));
 }

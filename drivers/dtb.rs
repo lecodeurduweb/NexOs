@@ -165,6 +165,7 @@ pub struct DeviceTreeInfo {
     pub psci_hvc: bool,
     pub psci_cpu_on_id: u32,
     pub genet_base: Option<u64>,
+    pub genet_size: u64,
     pub genet_mac: Option<[u8; 6]>,
     pub genet_phy_addr: Option<u8>,
     pub emmc2_base: Option<u64>,
@@ -192,6 +193,7 @@ impl DeviceTreeInfo {
             psci_hvc: false,
             psci_cpu_on_id: 0xC400_0003,
             genet_base: None,
+            genet_size: 0,
             genet_mac: None,
             genet_phy_addr: None,
             emmc2_base: None,
@@ -614,8 +616,9 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
 
         // BCM2711 GENET / EMMC2
         if compat_contains(compat, "brcm,bcm2711-genet-v5") {
-            if let Some((b, _)) = read_reg_pair(0) {
+            if let Some((b, size)) = read_reg_pair(0).filter(|&(base, size)| base != 0 && size >= 0x504c) {
                 info.genet_base = Some(b);
+                info.genet_size = size;
             }
             genet_phy_handle = phy_handle;
             if mac_opt.is_some() {

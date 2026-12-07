@@ -103,6 +103,52 @@ mod dhcp_tests {
     }
 
     #[test]
+    fn client_retries_renews_rebinds_and_expires() {
+        use super::network::dhcp::{Action, Client};
+        let mut client = Client::default();
+        assert!(matches!(client.tick(0, || XID), Some(Action::Discover(XID))));
+        assert!(client.tick(999, || 0).is_none());
+        assert!(matches!(client.tick(1000, || 0), Some(Action::Discover(XID))));
+        assert!(matches!(client.receive(&reply(DHCP_OFFER), MAC, 1001), Some(Action::Request(XID, _))));
+        assert!(matches!(client.receive(&reply(DHCP_ACK), MAC, 1002), Some(Action::Configure(_))));
+        let t1 = 1_801_002;
+        let t2 = 3_151_002;
+        assert!(client.tick(t1 - 1, || 0).is_none());
+        assert!(matches!(client.tick(t1, || 42), Some(Action::Renew { xid: 42, destination, .. })
+            if destination == Ipv4Addr::new(10, 77, 0, 1)));
+        assert!(matches!(client.tick(t2, || 0), Some(Action::Renew { xid: 42, destination, .. })
+            if destination == Ipv4Addr::BROADCAST));
+        assert!(matches!(client.tick(3_601_002, || 0), Some(Action::Clear)));
+        assert!(matches!(client.tick(3_601_003, || 43), Some(Action::Discover(43))));
+    }
+
+    #[test]
+    fn request_ignores_foreign_nak_and_acquisition_timeout_changes_transaction() {
+        use super::network::dhcp::{Action, Client};
+        let mut client = Client::default();
+        client.tick(0, || XID);
+        client.receive(&reply(DHCP_OFFER), MAC, 1);
+        let mut nak = reply(DHCP_NAK);
+        nak[248] = 77;
+        assert!(client.receive(&nak, MAC, 2).is_none());
+        assert!(matches!(client.tick(1001, || 0), Some(Action::Request(XID, _))));
+        assert!(client.tick(30_001, || 0).is_none());
+        assert!(matches!(client.tick(31_001, || 43), Some(Action::Discover(43))));
+        assert!(client.receive(&reply(DHCP_OFFER), MAC, 31_002).is_none());
+    }
+
+    #[test]
+    fn renewal_uses_ciaddr_without_selecting_options() {
+        use super::network::dhcp::build_renewal;
+        let mut packet = [0xff; 300];
+        let ip = Ipv4Addr::new(10, 77, 0, 2);
+        assert_eq!(build_renewal(&mut packet, MAC, XID, ip, false), Some(300));
+        assert_eq!(&packet[10..12], &[0, 0]);
+        assert_eq!(&packet[12..16], &ip.0);
+        assert_eq!(&packet[240..253], &[53, 1, DHCP_REQUEST, 55, 7, 1, 3, 6, 51, 54, 58, 59, 255]);
+    }
+
+    #[test]
     fn discover_uses_client_identity_and_transaction_id() {
         let mut packet = [0u8; 300];
         let length = build_discover(&mut packet, MAC, XID).unwrap();
