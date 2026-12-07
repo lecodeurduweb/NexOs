@@ -19,17 +19,17 @@ La console affiche l’invite `nexos#` et, sur un volume neuf, un jeton de confi
 
 ## 2. Raspberry Pi 4 Model B
 
-Installer Rust avec la cible `aarch64-unknown-none`, les outils de compilation croisée AArch64, Python 3, Node.js 24 et `mtools`. Récupérer les quatre fichiers d’un même commit du [firmware Raspberry Pi](https://github.com/raspberrypi/firmware/tree/master/boot). Le répertoire indiqué ci-dessous doit contenir `start4.elf`, `fixup4.dat`, `bcm2711-rpi-4-b.dtb` et `overlays/disable-bt.dtbo`.
+Installer Rust avec la cible `aarch64-unknown-none`, les outils de compilation croisée AArch64, Python 3, Node.js 24 et `mtools`. Par défaut, le build télécharge les quatre fichiers depuis la version officielle [raspberrypi/firmware 1.20260915](https://github.com/raspberrypi/firmware/releases/tag/1.20260915), vérifie leurs SHA-256 épinglés et les conserve dans `build/cache/rpi-firmware-1.20260915/`. Une version locale peut être fournie avec `NEXOS_RPI4_FIRMWARE_DIR`; chaque fichier doit correspondre au SHA-256 épinglé.
 
 ```bash
-NEXOS_RPI4_FIRMWARE_DIR=/chemin/vers/firmware/boot ./build.sh sd
+./build.sh sd
 python3 scripts/verify_rpi4_sd.py --self-test
 python3 scripts/verify_rpi4_sd.py build/rpi4/nexos-rpi4-sd.img build/rpi4/kernel8.img
 sha256sum build/rpi4/nexos-rpi4-sd.img
 mdir -i build/rpi4/nexos-rpi4-sd.img@@1048576 ::/ ::/overlays
 ```
 
-Le vérificateur contrôle le partitionnement, les tables FAT et la correspondance avec le noyau AArch64 compilé. La commande `mdir` permet de vérifier en plus la présence des quatre fichiers de firmware. Les images produites sans `NEXOS_RPI4_FIRMWARE_DIR` nécessitent l’ajout de ces fichiers. Régénérer l’image pour mettre à jour ensemble le noyau et les fichiers de NexOS Control.
+Le build vérifie automatiquement l’image, y compris les quatre fichiers de firmware (SHA-256 et en-têtes FDT pour le DTB et l’overlay), les directives AArch64/UART et la correspondance exacte avec le noyau compilé. `mdir` reste disponible pour inspection manuelle. Régénérer l’image pour mettre à jour ensemble le noyau et les fichiers de NexOS Control.
 
 Pour un essai matériel après ces contrôles, choisir **Utiliser une image personnalisée** dans Raspberry Pi Imager, sélectionner le fichier `.img`, puis vérifier la capacité et l’identité de la microSD de test. L’écriture efface le support sélectionné. Attendre la fin de la vérification d’Imager, éjecter la carte et l’insérer dans le Pi hors tension.
 
@@ -49,7 +49,7 @@ Brancher le câble RJ45 avant le démarrage. La section Network présente le lie
 Le fichier NXM Q8_0 validé mesure 557 883 516 octets. Générer une image de 640 Mio pour disposer de l’espace nécessaire, puis copier le modèle vérifié sur l’image avant de la flasher. La procédure utilise `mtools` et laisse le modèle sous le nom attendu par l’auto-chargement.
 
 ```bash
-NEXOS_RPI4_SIZE_MIB=640 NEXOS_RPI4_FIRMWARE_DIR=/chemin/vers/firmware/boot ./build.sh sd
+NEXOS_RPI4_SIZE_MIB=640 ./build.sh sd
 python3 scripts/convert_to_nxm.py --verify /chemin/vers/MODEL.NXM
 mcopy -i build/rpi4/nexos-rpi4-sd.img@@1048576 /chemin/vers/MODEL.NXM ::/MODEL.NXM
 python3 scripts/verify_rpi4_sd.py build/rpi4/nexos-rpi4-sd.img build/rpi4/kernel8.img

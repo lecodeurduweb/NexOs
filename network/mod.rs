@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 
 use crate::arch::timer;
 use crate::drivers::dtb::DeviceTreeInfo;
-use crate::drivers::net::NetDevice;
+use crate::drivers::net::{NetDevice, RxOutcome};
 use crate::drivers::virtio::net::VirtioNet;
 use crate::klog;
 use crate::log::LogLevel;
@@ -26,10 +26,7 @@ use crate::scheduler;
 use crate::sync::SpinLock;
 
 use arp::{build_arp_reply, build_arp_request, is_valid_unicast_mac, parse_arp, ArpTable};
-use dhcp::{
-    build_discover, build_request, parse_reply, DhcpOffer, DHCP_ACK, DHCP_CLIENT_PORT, DHCP_OFFER,
-    DHCP_SERVER_PORT,
-};
+use dhcp::{build_discover, build_renewal, build_request, Action, Client, DHCP_CLIENT_PORT, DHCP_SERVER_PORT};
 use dns::{build_query, parse_response_for, DnsAnswer, DNS_PORT};
 use eth::{build_eth, parse_eth, Ipv4Addr, MacAddr, ETH_TYPE_ARP, ETH_TYPE_IPV4, ETH_TYPE_IPV6};
 use icmp::{
@@ -46,7 +43,6 @@ use udp::{build_udp, parse_udp};
 pub enum ConfigSource {
     Unconfigured,
     Dhcp,
-    StaticFallback,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -86,10 +82,12 @@ struct NetStack {
     tcp: TcpTable,
     ip_id: u16,
     rx_packets: u64,
+    rx_dropped: u64,
+    rx_errors: u64,
     tx_packets: u64,
     rx_bytes: u64,
     tx_bytes: u64,
-    last_dhcp_offer: Option<DhcpOffer>,
+    dhcp: Client,
     last_dns_answer: Option<DnsAnswer>,
     expected_dns_port: u16,
     expected_dns_host: Option<String>,
@@ -113,10 +111,12 @@ impl NetStack {
             tcp: TcpTable::new(),
             ip_id: 1,
             rx_packets: 0,
+            rx_dropped: 0,
+            rx_errors: 0,
             tx_packets: 0,
             rx_bytes: 0,
             tx_bytes: 0,
-            last_dhcp_offer: None,
+            dhcp: Client::default(),
             last_dns_answer: None,
             expected_dns_port: 0,
             expected_dns_host: None,
@@ -289,8 +289,8 @@ impl NetStack {
                     IP_PROTO_UDP => {
                         if let Some(udp) = parse_udp(ip.payload) {
                             if udp.dst_port == DHCP_CLIENT_PORT && udp.src_port == DHCP_SERVER_PORT {
-                                if let Some(offer) = parse_reply(udp.payload, 0x4E45_5831) {
-                                    self.last_dhcp_offer = Some(offer);
+                                if let Some(action) = self.dhcp.receive(udp.payload, self.mac, now_ms) {
+                                    self.apply_dhcp(action);
                                 }
                             } else if udp.src_port == DNS_PORT
                                 && self.expected_dns_port != 0
@@ -347,18 +347,65 @@ impl NetStack {
         }
     }
 
+    fn apply_dhcp(&mut self, action: Action) {
+        let mut packet = [0; 300];
+        let (destination, length) = match action {
+            Action::Discover(xid) => (Ipv4Addr::BROADCAST, build_discover(&mut packet, self.mac, xid)),
+            Action::Request(xid, offer) => (Ipv4Addr::BROADCAST,
+                build_request(&mut packet, self.mac, xid, offer.your_ip, offer.server_ip)),
+            Action::Renew { xid, ip, destination } => (destination,
+                build_renewal(&mut packet, self.mac, xid, ip, destination == Ipv4Addr::BROADCAST)),
+            Action::Configure(lease) => {
+                self.ip = lease.your_ip;
+                self.mask = lease.subnet_mask;
+                self.gateway = lease.router;
+                self.dns = lease.dns_server;
+                self.config_source = ConfigSource::Dhcp;
+                klog!(LogLevel::Info, "dhcp", "DHCP ACK lease={} IP={} gw={} dns={} (lease {}s)",
+                    lease.server_ip, self.ip, self.gateway, self.dns, lease.lease_secs);
+                return;
+            }
+            Action::Clear => {
+                self.ip = Ipv4Addr::UNSPECIFIED;
+                self.mask = Ipv4Addr::UNSPECIFIED;
+                self.gateway = Ipv4Addr::UNSPECIFIED;
+                self.dns = Ipv4Addr::UNSPECIFIED;
+                self.config_source = ConfigSource::Unconfigured;
+                self.arp = ArpTable::new();
+                self.tcp.clear_connections();
+                klog!(LogLevel::Warn, "dhcp", "DHCP lease lost; restarting discovery");
+                return;
+            }
+        };
+        if let Some(n) = length {
+            self.send_udp_packet(destination, DHCP_CLIENT_PORT, DHCP_SERVER_PORT, &packet[..n]);
+        }
+    }
+
     fn poll_locked(&mut self) {
         let mut rx_buf = [0u8; 2048];
         for _ in 0..16 {
-            if let Some(len) = self.dev.recv_frame(&mut rx_buf) {
-                self.rx_packets += 1;
-                self.rx_bytes += len as u64;
-                self.handle_frame(&rx_buf[..len]);
-            } else {
-                break;
+            match self.dev.receive(&mut rx_buf) {
+                RxOutcome::Frame(len) => {
+                    self.rx_packets += 1;
+                    self.rx_bytes += len as u64;
+                    self.handle_frame(&rx_buf[..len]);
+                }
+                RxOutcome::Dropped => self.rx_dropped = self.rx_dropped.saturating_add(1),
+                RxOutcome::Empty => break,
+                RxOutcome::Fault(error) => {
+                    self.rx_errors = self.rx_errors.saturating_add(1);
+                    if self.rx_errors.is_power_of_two() {
+                        klog!(LogLevel::Warn, "net", "RX fault {:?}, count={}", error, self.rx_errors);
+                    }
+                    break;
+                }
             }
         }
         let now_ms = timer::uptime_ms();
+        if let Some(action) = self.dhcp.tick(now_ms, new_dhcp_xid) {
+            self.apply_dhcp(action);
+        }
         let retx = self.tcp.tick(now_ms);
         if !retx.is_empty() {
             self.send_tcp_segments(retx);
@@ -369,7 +416,7 @@ impl NetStack {
 static NET_STACK: SpinLock<Option<NetStack>> = SpinLock::new(None);
 
 /// Probe board NIC (VirtIO-Net on QEMU `virt`, or GENET v5 on Raspberry Pi 4),
-/// run IPv6 + mock GENET checks, perform DHCP discovery (with static fallback),
+/// run IPv6 + mock GENET checks, perform DHCP discovery,
 /// and start TCP Echo service + net-poll task.
 pub fn init(dtb: &DeviceTreeInfo) -> bool {
     match ipv6::self_test() {
@@ -402,8 +449,9 @@ pub fn init(dtb: &DeviceTreeInfo) -> bool {
 
     #[cfg(feature = "board-rpi4")]
     if dev.is_none() {
-        if let Some(genet_base) = dtb.genet_base {
+        if let (Some(genet_base), Some(phy_id)) = (dtb.genet_base, dtb.genet_phy_addr) {
             let mut genet = crate::drivers::net::genet::Bcm2711Genet::new(genet_base as usize);
+            genet.set_phy_id(phy_id);
             if let Some(m) = dtb.genet_mac {
                 genet.set_mac_addr(m);
             }
@@ -424,22 +472,19 @@ pub fn init(dtb: &DeviceTreeInfo) -> bool {
         *guard = Some(NetStack::new(nic));
     }
 
-    // Attempt DHCPv4 configuration (Discover -> Offer -> Request -> Ack)
-    let dhcp_ok = try_dhcp(800);
-    if !dhcp_ok {
-        let mut guard = NET_STACK.lock();
-        if let Some(st) = guard.as_mut() {
-            st.ip = Ipv4Addr::new(10, 77, 0, 2);
-            st.mask = Ipv4Addr::new(255, 255, 255, 0);
-            st.gateway = Ipv4Addr::new(10, 77, 0, 1);
-            st.dns = Ipv4Addr::new(10, 77, 0, 1);
-            st.config_source = ConfigSource::StaticFallback;
-            // Announce presence with gratuitous ARP
-            let mut garp = [0u8; 32];
-            if let Some(n) = build_arp_request(&mut garp, st.mac, st.ip, st.gateway) {
-                st.send_eth_raw(MacAddr::BROADCAST, ETH_TYPE_ARP, &garp[..n]);
-            }
+    // Give the initial lease a short head start. The polling task continues
+    // trying DHCP even when the cable or the server is absent at boot.
+    let deadline = timer::uptime_ms().saturating_add(3000);
+    loop {
+        poll();
+        if stats().config_source == ConfigSource::Dhcp {
+            break;
         }
+        if timer::uptime_ms() >= deadline {
+            klog!(LogLevel::Warn, "dhcp", "No DHCP lease yet; IPv4 unconfigured, discovery continues");
+            break;
+        }
+        scheduler::sleep_ms(10);
     }
 
     // Start built-in TCP Echo listener on port 7070 for Stage 11 validation
@@ -449,7 +494,7 @@ pub fn init(dtb: &DeviceTreeInfo) -> bool {
     klog!(
         LogLevel::Info,
         "net",
-        "Network ready ({:?}): MAC={} IP={} IPv6={} MASK={} GW={} DNS={} | TCP Echo :7070",
+        "Network interface initialized ({:?}): MAC={} IP={} IPv6={} MASK={} GW={} DNS={} | TCP Echo :7070",
         st.config_source,
         mac,
         st.ip,
@@ -478,112 +523,10 @@ pub fn poll() {
     }
 }
 
-pub fn try_dhcp(timeout_ms: u64) -> bool {
-    let xid = 0x4E45_5831u32;
-    {
-        let mut guard = NET_STACK.lock();
-        let Some(st) = guard.as_mut() else {
-            return false;
-        };
-        st.last_dhcp_offer = None;
-        let mut pkt = [0u8; 320];
-        if let Some(n) = build_discover(&mut pkt, st.mac, xid) {
-            st.send_udp_packet(Ipv4Addr::BROADCAST, DHCP_CLIENT_PORT, DHCP_SERVER_PORT, &pkt[..n]);
-        }
-    }
-
-    let deadline = timer::uptime_ms() + timeout_ms;
-    let mut offer_opt = None;
-    let mut retried = false;
-    let half = timer::uptime_ms() + timeout_ms / 2;
-
-    while timer::uptime_ms() < deadline {
-        {
-            let mut guard = NET_STACK.lock();
-            if let Some(st) = guard.as_mut() {
-                st.poll_locked();
-                if let Some(off) = st.last_dhcp_offer.take() {
-                    if off.msg_type == DHCP_OFFER {
-                        offer_opt = Some(off);
-                        break;
-                    }
-                }
-                if !retried && timer::uptime_ms() >= half {
-                    retried = true;
-                    let mut pkt = [0u8; 320];
-                    if let Some(n) = build_discover(&mut pkt, st.mac, xid) {
-                        st.send_udp_packet(
-                            Ipv4Addr::BROADCAST,
-                            DHCP_CLIENT_PORT,
-                            DHCP_SERVER_PORT,
-                            &pkt[..n],
-                        );
-                    }
-                }
-            }
-        }
-        scheduler::sleep_ms(10);
-    }
-
-    let Some(offer) = offer_opt else {
-        return false;
-    };
-
-    {
-        let mut guard = NET_STACK.lock();
-        if let Some(st) = guard.as_mut() {
-            st.last_dhcp_offer = None;
-            let mut pkt = [0u8; 320];
-            if let Some(n) = build_request(&mut pkt, st.mac, xid, offer.your_ip, offer.server_ip) {
-                st.send_udp_packet(
-                    Ipv4Addr::BROADCAST,
-                    DHCP_CLIENT_PORT,
-                    DHCP_SERVER_PORT,
-                    &pkt[..n],
-                );
-            }
-        }
-    }
-
-    let ack_deadline = timer::uptime_ms() + 800;
-    while timer::uptime_ms() < ack_deadline {
-        {
-            let mut guard = NET_STACK.lock();
-            if let Some(st) = guard.as_mut() {
-                st.poll_locked();
-                if let Some(ack) = st.last_dhcp_offer.take() {
-                    if ack.msg_type == DHCP_ACK {
-                        st.ip = ack.your_ip;
-                        st.mask = ack.subnet_mask;
-                        st.gateway = if ack.router != Ipv4Addr::UNSPECIFIED {
-                            ack.router
-                        } else {
-                            offer.router
-                        };
-                        st.dns = if ack.dns_server != Ipv4Addr::UNSPECIFIED {
-                            ack.dns_server
-                        } else {
-                            st.gateway
-                        };
-                        st.config_source = ConfigSource::Dhcp;
-                        klog!(
-                            LogLevel::Info,
-                            "dhcp",
-                            "DHCP ACK lease={} IP={} gw={} dns={} (lease {}s)",
-                            ack.server_ip,
-                            st.ip,
-                            st.gateway,
-                            st.dns,
-                            ack.lease_secs
-                        );
-                        return true;
-                    }
-                }
-            }
-        }
-        scheduler::sleep_ms(10);
-    }
-    false
+fn new_dhcp_xid() -> u32 {
+    crate::security::csprng::next_u32()
+        .unwrap_or_else(|_| timer::read_cntpct() as u32)
+        .max(1)
 }
 
 pub fn ping(dst: Ipv4Addr, count: u16, timeout_ms: u64) -> Vec<PingResult> {
@@ -725,7 +668,7 @@ pub fn ifconfig_summary() -> String {
         return String::from("  No network device initialized.\n");
     };
     let mut s = format!(
-        "  {} ({:?}) link={}\n    MAC:  {}\n    IPv4: {} / {}  GW: {}  DNS: {}\n    IPv6: {}/64\n    RX:   {} pkts ({} B) | TX: {} pkts ({} B)\n  ARP table:\n",
+        "  {} ({:?}) link={}\n    MAC:  {}\n    IPv4: {} / {}  GW: {}  DNS: {}\n    IPv6: {}/64\n    RX:   {} pkts ({} B), {} dropped, {} errors | TX: {} pkts ({} B)\n  ARP table:\n",
         st.dev.name(),
         st.config_source,
         if st.dev.link_up() { "UP" } else { "DOWN" },
@@ -737,6 +680,8 @@ pub fn ifconfig_summary() -> String {
         st.ip6,
         st.rx_packets,
         st.rx_bytes,
+        st.rx_dropped,
+        st.rx_errors,
         st.tx_packets,
         st.tx_bytes
     );

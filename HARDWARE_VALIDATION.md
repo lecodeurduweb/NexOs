@@ -29,16 +29,12 @@
    ```bash
    ./build.sh sd
    ```
-   Cela produit `build/rpi4/nexos-rpi4-sd.img` (32 MiB, partition 1 FAT32 LBA active `0x80`, alignée à 2048 secteurs).
+   Cela produit `build/rpi4/nexos-rpi4-sd.img` (512 MiB par défaut, partition 1 FAT32 LBA active `0x80`, alignée à 2048 secteurs). Le build récupère les quatre fichiers requis depuis `raspberrypi/firmware` version `1.20260915`, vérifie leurs SHA-256 épinglés et inclut `start4.elf`, `fixup4.dat`, `bcm2711-rpi-4-b.dtb` et `overlays/disable-bt.dtbo`. Le vérificateur de l'image s'exécute à la fin du build et compare `KERNEL8.IMG` à `build/rpi4/kernel8.img`.
 2. Flasher l'image sur la carte microSD (remplacer `/dev/sdX` par le périphérique réel) :
    ```bash
    sudo dd if=build/rpi4/nexos-rpi4-sd.img of=/dev/sdX bs=4M status=progress conv=fsync
    ```
-3. **Ajouter le firmware propriétaire VideoCore (obligatoire)** :  
-   Monter la partition FAT32 (`KERNEL8.IMG`, `CONFIG.TXT`, `CMDLINE.TXT`, `README.TXT`) et copier depuis le dépôt officiel `raspberrypi/firmware` (`boot/`) :
-   - `start4.elf`
-   - `fixup4.dat`
-   - `bcm2711-rpi-4-b.dtb`
+3. Le firmware nécessaire et l'overlay Bluetooth sont déjà inclus dans l'image vérifiée. Le cache local correspondant à la version épinglée est `build/cache/rpi-firmware-1.20260915/`; aucune copie manuelle de firmware n'est nécessaire.
 
 ---
 
@@ -55,17 +51,17 @@
 
 ## 4. Diagnostic (écran noir / absence de console UART)
 
-- **Aucun affichage HDMI** : Normal. NexOS est **headless** (`gpu_mem=16`, aucune sortie graphique).
-- **LED verte ACT ne clignote pas** : `start4.elf` / `fixup4.dat` manquants ou carte microSD mal flashée.
+- **Aucun affichage HDMI** : Normal. NexOS est **headless** (`gpu_mem=64`, aucune sortie graphique).
+- **LED verte ACT ne clignote pas** : contrôler le flashage, ainsi que la présence et les tailles de `start4.elf` / `fixup4.dat` dans l'image.
 - **UART muet** :
   - Vérifier le croisement TX/RX et la masse (GND).
-  - Vérifier que `config.txt` contient bien `enable_uart=1`, `uart_2ndstage=1`, `dtoverlay=disable-bt`, `arm_64bit=1`.
-- **Blocage après `uart_2ndstage`** : Vérifier la présence de `bcm2711-rpi-4-b.dtb` et que `kernel8.img` est bien à la racine FAT32.
+  - Vérifier `enable_uart=1`, `uart_2ndstage=1`, `dtoverlay=disable-bt` et `arm_64bit=1` dans `config.txt`, ainsi que `console=serial0,115200` dans `cmdline.txt`.
+- **Blocage après `uart_2ndstage`** : Vérifier la présence de `bcm2711-rpi-4-b.dtb`, `overlays/disable-bt.dtbo` et `kernel8.img` dans les chemins attendus.
 
 ---
 
 ## 5. Procédure de récupération
 
 1. Retirer la carte microSD du Raspberry Pi 4.
-2. La monter sur un PC hôte, vérifier/restaurer `kernel8.img`, `config.txt` et les fichiers `start4.elf`, `fixup4.dat`, `bcm2711-rpi-4-b.dtb`.
-3. En cas de corruption de `/disk/NEXUSERS.DB` ou de la partition, reflasher `build/rpi4/nexos-rpi4-sd.img` via `dd` et recopier les 3 fichiers firmware.
+2. La monter sur un PC hôte, vérifier/restaurer `kernel8.img`, `config.txt`, `cmdline.txt` et les quatre fichiers firmware/overlay depuis l'image construite ou le cache épinglé.
+3. En cas de corruption de `/disk/NEXUSERS.DB` ou de la partition, reflasher l'image complète `build/rpi4/nexos-rpi4-sd.img` via `dd`.

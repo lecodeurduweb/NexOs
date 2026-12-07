@@ -17,20 +17,15 @@
 
 ## 2. Préparation de la Carte microSD
 
-1. Créez une table de partitions **MBR (DOS)** avec une première partition primaire **FAT32 LBA** (type `0x0c`, minimum 128 Mio, idéalement 512 Mio–1 Gio). Formatez-la en FAT32 (`mkfs.vfat -F 32 -n NEXOSBOOT /dev/sdX1`).
-2. Copiez à la racine de la partition FAT32 les fichiers officiels du firmware Raspberry Pi 4 (dépôt `raspberrypi/firmware`, répertoire `boot/`) :
-   - `start4.elf` *(firmware VideoCore Pi 4)*
-   - `fixup4.dat` *(table de correction mémoire VideoCore)*
-   - `bcm2711-rpi-4-b.dtb` *(Device Tree officiel BCM2711)*
-   - `overlays/disable-bt.dtbo` *(dossier `/overlays/disable-bt.dtbo` requis par `dtoverlay=disable-bt` pour basculer PL011 UART0 vers GPIO 14/15)*
-   - *(Note : `bootcode.bin` réside dans l'EEPROM SPI du Pi 4 et n'est pas requis sur la SD.)*
-3. Compilez NexOS pour Pi 4 et copiez les artefacts générés à la racine de la partition FAT32 :
+1. Construisez et vérifiez l'image MBR + FAT32 complète :
    ```bash
-   ./build.sh rpi4
-   cp build/rpi4/kernel8.img /mnt/sd/kernel8.img
-   cp build/rpi4/config.txt  /mnt/sd/config.txt
-   sync
+   ./build.sh sd
+   python3 scripts/verify_rpi4_sd.py --self-test
+   python3 scripts/verify_rpi4_sd.py build/rpi4/nexos-rpi4-sd.img build/rpi4/kernel8.img
    ```
+   Le build récupère depuis `raspberrypi/firmware` la version épinglée `1.20260915`, vérifie les SHA-256 des fichiers et inclut `start4.elf`, `fixup4.dat`, `bcm2711-rpi-4-b.dtb` et `overlays/disable-bt.dtbo`. En option, `NEXOS_RPI4_FIRMWARE_DIR` sélectionne un répertoire local contenant les quatre fichiers aux SHA-256 épinglés.
+2. Flashez `build/rpi4/nexos-rpi4-sd.img` via Raspberry Pi Imager ou un outil équivalent. Avant une commande d'écriture directe, vérifiez soigneusement l'identité de la microSD; l'écriture efface le support sélectionné.
+3. *(Note : `bootcode.bin` réside dans l'EEPROM SPI du Pi 4 et n'est pas requis sur la SD.)*
 
 ---
 
@@ -118,7 +113,7 @@ Ces étapes constituent une procédure à effectuer et consigner; elles ne signi
 1. **UART / console** : confirmer des caractères lisibles à 115200 8N1, l'invite `nexos#`, puis saisir `help` et `uptime`. Vérifier que la commande est reçue et que la valeur d'uptime augmente. Cela teste aussi RX, pas seulement la sortie de démarrage.
 2. **Timer** : dans le journal, confirmer le message de démarrage du Generic Timer et `Stage 5 verified: 30 periodic timer ticks observed`; comparer deux réponses `uptime` séparées de quelques secondes avec le temps écoulé. Un blocage ou une valeur qui n'avance pas est un échec.
 3. **EMMC2 / microSD** : confirmer `BCM2711 EMMC2 SD ready` avec un nombre de secteurs cohérent, puis `ls /disk` si une partition FAT reconnue est montée. Commencer en lecture seule. Pour vérifier écriture/lecture, utiliser une carte de test sauvegardée ou jetable, créer un fichier de test avec `write /disk/RPI4TEST.TXT rpi4-validation`, vérifier avec `cat /disk/RPI4TEST.TXT`, puis `sync` et `rm /disk/RPI4TEST.TXT`; ne jamais écrire directement dans les secteurs de démarrage ni sur une carte contenant des données non sauvegardées.
-4. **GENET / Ethernet** : connecter le RJ45 à un réseau actif et vérifier les LED de lien. Dans NexOS, lancer `ifconfig`; confirmer le MAC non nul, l'état de lien/compteurs et une adresse DHCP. Lancer `ping <adresse-de-la-passerelle>` et vérifier les réponses ainsi que l'augmentation des compteurs. Si le réseau n'offre pas DHCP, noter le repli statique et ne considérer le ping comme concluant que si cette adresse est routable dans le réseau de test.
+4. **GENET / Ethernet** : connecter le RJ45 à un réseau de test actif avec un serveur DHCP et vérifier les LED de lien. Dans NexOS, lancer `ifconfig`; confirmer le MAC non nul, l'état de lien/compteurs et une adresse obtenue par DHCP. Lancer `ping <adresse-de-la-passerelle>` et vérifier les réponses ainsi que l'augmentation des compteurs. Sans bail DHCP valide, IPv4 reste non configuré et aucun ping IPv4 n'est attendu.
 5. **Rapport** : conserver les lignes de log de chaque pilote, les sorties des commandes, le résultat (PASS/FAIL/BLOCKED) et le câblage/réseau/carte utilisés. Une réussite de mock ou de QEMU ne remplace aucun de ces tests sur le Pi.
 
 ---

@@ -97,6 +97,8 @@ build_sd() {
     echo "==> Building Raspberry Pi 4 MBR + FAT32 SD Card Image..."
     python3 scripts/mk_rpi4_sd.py build/rpi4/kernel8.img build/rpi4/config.txt \
         build/rpi4/nexos-rpi4-sd.img build/control "${image_args[@]}"
+    python3 scripts/verify_rpi4_sd.py \
+        build/rpi4/nexos-rpi4-sd.img build/rpi4/kernel8.img
     ls -lh build/rpi4/nexos-rpi4-sd.img
 }
 

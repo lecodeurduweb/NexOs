@@ -10,7 +10,7 @@ La compilation de référence échoue initialement dans `build.sh` lorsque GCC c
 La construction complète passe ensuite:
 
 - `./build.sh all`: compile les binaires EL0, QEMU virt et Raspberry Pi 4.
-- `./build.sh sd`: produit une image MBR + FAT32 de 32 MiB.
+- `./build.sh sd`: produit une image MBR + FAT32 de 512 MiB par défaut, avec le firmware Raspberry Pi 1.20260915 vérifié par SHA-256.
 - Smoke boot QEMU: EL2 -> EL1, 4 cœurs, DTB, GIC, timer, MMU, heap, IPC, stockage, réseau, RBAC, AI Core et shell EL0.
 - `scripts/test_stage13_web.py`: passe sur HTTP/1.1, HTTPS, setup premier boot, login, RBAC et persistance.
 - `scripts/convert_to_nxm.py --verify`: passe pour les formats JSON et llama2.c.
@@ -29,7 +29,7 @@ NON COMMENCE, EN DEVELOPPEMENT, IMPLEMENTE, COMPILE, TESTE (QEMU), VALIDE (mater
 | QEMU AArch64 | TESTE (QEMU) | boot virt, GICv2, Cortex-A72, SMP4, VirtIO-RNG/Blk/Net. |
 | Image Raspberry Pi 4 | COMPILE | `kernel8.img`, ELF, `config.txt`, image SD MBR+FAT32 générés. |
 | Boot ARM64 / EL2-EL1 | TESTE (QEMU) | `_start`, BSS, piles, FP/SIMD, EL2→EL1 vérifiés sous QEMU. |
-| Raspberry Pi 4 boot firmware | NON VALIDE | firmware propriétaire requis hors dépôt; aucun matériel disponible dans cette session. |
+| Raspberry Pi 4 boot firmware | IMAGE VÉRIFIÉE / MATÉRIEL NON VALIDÉ | firmware officiel 1.20260915 inclus dans l'image et haché; aucun matériel disponible dans cette session. |
 | Exceptions / vecteurs | TESTE (QEMU) | sauvegarde registre/NEON, BRK #0x42, reprise ERET et faute EL0 testées. |
 | DTB | TESTE (QEMU) | RAM, réservations, GIC, UART, timer, CPUs et VirtIO lus depuis DTB. |
 | GICv2 / timer | TESTE (QEMU) | GICv2 + ticks 100 Hz vérifiés. Pi4 GIC-400 non validé physiquement. |
@@ -72,5 +72,4 @@ NON COMMENCE, EN DEVELOPPEMENT, IMPLEMENTE, COMPILE, TESTE (QEMU), VALIDE (mater
 - Le test TAP dépend de `CAP_NET_ADMIN`/création d'interface.
 - Le TLS utilise des implémentations internes minimales plutôt que une bibliothèque externe largement auditee; elles sont testées mais la mission sécurité exige une validation cryptographique indépendante avant production.
 - Les pilotes USB ne sont pas une couche complète vérifiable.
-- L'intégrité du boot Pi4 dépend du firmware VideoCore fourni séparément sur la carte SD.
-
+- L'amorçage Pi4 dépend toujours du firmware VideoCore officiel; le build épingle la version 1.20260915, vérifie ses SHA-256 et l'inclut dans l'image, mais ne valide pas un démarrage physique.

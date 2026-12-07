@@ -27,6 +27,7 @@ jobs:
             qemu-system-arm \
             iproute2 \
             openssl \
+            mtools \
             python3
 
       - name: Install Rust toolchain and ARM64 target

@@ -223,6 +223,14 @@ impl TcpTable {
         None
     }
 
+    pub fn clear_connections(&mut self) {
+        for socket in &mut self.sockets {
+            if socket.state != TcpState::Listen {
+                socket.reset();
+            }
+        }
+    }
+
     pub fn listen(&mut self, port: u16, echo_mode: bool) -> Option<usize> {
         for (i, s) in self.sockets.iter().enumerate() {
             if s.active && s.state == TcpState::Listen && s.local_port == port {

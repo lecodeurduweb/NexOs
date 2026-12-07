@@ -13,18 +13,120 @@ Performs strict validation of:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import struct
 import sys
 import tempfile
 
 
-REQUIRED_FILES = [
-    b"KERNEL8 IMG",
-    b"CONFIG  TXT",
-    b"CMDLINE TXT",
-    b"README  TXT",
-]
+if __package__:
+    from .rpi4_firmware import FIRMWARE_SHA256
+else:
+    from rpi4_firmware import FIRMWARE_SHA256
+
+
+REQUIRED_FILES = (
+    "KERNEL8.IMG",
+    "CONFIG.TXT",
+    "CMDLINE.TXT",
+    "README.TXT",
+    "START4.ELF",
+    "FIXUP4.DAT",
+    "BCM2711-RPI-4-B.DTB",
+    "overlays/disable-bt.dtbo",
+)
+
+
+def directory_entries(data: bytes) -> dict[str, tuple[int, int, int]]:
+    entries = {}
+    long_name_parts: dict[int, str] = {}
+    for offset in range(0, len(data), 32):
+        ent = data[offset : offset + 32]
+        if ent[0] == 0:
+            break
+        if ent[0] == 0xE5:
+            long_name_parts.clear()
+            continue
+        if ent[11] == 0x0F:
+            ordinal = ent[0] & 0x1F
+            name_bytes = ent[1:11] + ent[14:26] + ent[28:32]
+            name = name_bytes.decode("utf-16le", errors="ignore").rstrip("\x00\uffff")
+            long_name_parts[ordinal] = name
+            continue
+        if ent[11] & 0x08:
+            long_name_parts.clear()
+            continue
+        if long_name_parts:
+            name = "".join(long_name_parts[i] for i in sorted(long_name_parts))
+        else:
+            short_base = ent[0:8].decode("ascii", errors="ignore").rstrip()
+            short_ext = ent[8:11].decode("ascii", errors="ignore").rstrip()
+            name = short_base + (("." + short_ext) if short_ext else "")
+        long_name_parts.clear()
+        hi = struct.unpack_from("<H", ent, 20)[0]
+        lo = struct.unpack_from("<H", ent, 26)[0]
+        first_cluster = (hi << 16) | lo
+        size = struct.unpack_from("<I", ent, 28)[0]
+        entries[name.casefold()] = (first_cluster, size, ent[11])
+    return entries
+
+
+def read_fat32_directory(
+    f,
+    part_lba: int,
+    rsvd: int,
+    nfats: int,
+    fatsz: int,
+    spc: int,
+    first_cluster: int,
+    max_cluster: int,
+) -> bytes:
+    data_start_lba = part_lba + rsvd + nfats * fatsz
+    fat_offset = (part_lba + rsvd) * 512
+    cluster_size = spc * 512
+    data = bytearray()
+    visited: set[int] = set()
+    cluster = first_cluster
+    while 2 <= cluster <= max_cluster:
+        if cluster in visited:
+            raise AssertionError(f"FAT32 directory cluster loop detected at {cluster}")
+        visited.add(cluster)
+        f.seek((data_start_lba + (cluster - 2) * spc) * 512)
+        chunk = f.read(cluster_size)
+        if len(chunk) != cluster_size:
+            raise AssertionError("FAT32 directory data is truncated")
+        data.extend(chunk)
+        f.seek(fat_offset + cluster * 4)
+        next_entry = f.read(4)
+        if len(next_entry) != 4:
+            raise AssertionError("FAT32 directory chain is truncated")
+        cluster = struct.unpack("<I", next_entry)[0] & 0x0FFFFFFF
+        if cluster >= 0x0FFFFFF8:
+            return bytes(data)
+    raise AssertionError(f"Invalid FAT32 directory cluster {cluster:#x}")
+
+
+def find_fat32_file(f, path: str, root_cluster: int, part_lba: int, rsvd: int,
+                    nfats: int, fatsz: int, spc: int, max_cluster: int):
+    directory = read_fat32_directory(
+        f, part_lba, rsvd, nfats, fatsz, spc, root_cluster, max_cluster
+    )
+    components = path.split("/")
+    for index, component in enumerate(components):
+        entry = directory_entries(directory).get(component.casefold())
+        if entry is None:
+            return None
+        cluster, size, attributes = entry
+        if index < len(components) - 1:
+            if not attributes & 0x10 or cluster < 2:
+                return None
+            directory = read_fat32_directory(
+                f, part_lba, rsvd, nfats, fatsz, spc, cluster, max_cluster
+            )
+        else:
+            return cluster, size
+    return None
 
 
 def read_fat32_file(
@@ -131,32 +233,23 @@ def verify_sd_image(path: str, kernel8_ref: str | None = None) -> int:
             raise AssertionError("FAT1 and FAT2 are inconsistent")
 
         max_cluster = count_of_clusters + 1
-        root_lba = part_lba + rsvd + nfats * fatsz
-        f.seek(root_lba * 512)
-        root_dir = f.read(spc * 512)
-
-        entries: dict[bytes, tuple[int, int]] = {}
-        for i in range(0, len(root_dir), 32):
-            ent = root_dir[i : i + 32]
-            if ent[0] == 0x00:
-                break
-            if ent[0] == 0xE5 or ent[11] == 0x0F:
-                continue
-            name = ent[0:11]
-            hi = struct.unpack_from("<H", ent, 20)[0]
-            lo = struct.unpack_from("<H", ent, 26)[0]
-            first_cluster = (hi << 16) | lo
-            size = struct.unpack_from("<I", ent, 28)[0]
-            entries[name] = (first_cluster, size)
-
+        entries = {}
         for req in REQUIRED_FILES:
-            if req not in entries:
-                raise AssertionError(f"Missing required file in FAT32 root: {req.decode()}")
-            cl, sz = entries[req]
+            found = find_fat32_file(
+                f, req, root_cl, part_lba, rsvd, nfats, fatsz, spc, max_cluster
+            )
+            if found is None:
+                raise AssertionError(f"Missing required FAT32 file: {req}")
+            cl, sz = found
             if sz == 0 or cl < 2:
-                raise AssertionError(f"Required file {req.decode()} is empty or invalid (size={sz}, cluster={cl})")
+                raise AssertionError(
+                    f"Required file {req} is empty or invalid (size={sz}, cluster={cl})"
+                )
+            entries[req] = found
 
-        k8_data = read_fat32_file(f, part_lba, rsvd, nfats, fatsz, spc, *entries[b"KERNEL8 IMG"], max_cluster)
+        k8_data = read_fat32_file(
+            f, part_lba, rsvd, nfats, fatsz, spc, *entries["KERNEL8.IMG"], max_cluster
+        )
         if len(k8_data) < 64 or k8_data[0x38:0x3C] != b"ARM\x64":
             raise AssertionError("KERNEL8.IMG missing ARM64 Image magic 'ARM\\x64' at offset 0x38")
         text_offset = struct.unpack_from("<Q", k8_data, 8)[0]
@@ -167,18 +260,75 @@ def verify_sd_image(path: str, kernel8_ref: str | None = None) -> int:
                 ref_bytes = kf.read()
             if k8_data != ref_bytes:
                 raise AssertionError("KERNEL8.IMG in SD image does not match build/rpi4/kernel8.img")
+        else:
+            raise AssertionError("A built kernel8.img reference is required for strict verification")
 
-        cfg_data = read_fat32_file(f, part_lba, rsvd, nfats, fatsz, spc, *entries[b"CONFIG  TXT"], max_cluster).decode(
-            "utf-8", errors="replace"
-        )
-        for needle in ("arm_64bit=1", "enable_uart=1", "kernel=kernel8.img", "dtoverlay=disable-bt"):
-            if needle not in cfg_data:
-                raise AssertionError(f"CONFIG.TXT missing required directive: {needle}")
+        firmware_data = {}
+        for req in REQUIRED_FILES[4:]:
+            firmware_data[req.lower()] = read_fat32_file(
+                f, part_lba, rsvd, nfats, fatsz, spc, *entries[req], max_cluster
+            )
+        for name in ("bcm2711-rpi-4-b.dtb", "overlays/disable-bt.dtbo"):
+            blob = firmware_data[name]
+            if len(blob) < 40 or blob[:4] != b"\xd0\x0d\xfe\xed":
+                raise AssertionError(f"{name} is not a valid flattened device tree blob")
+            total_size = struct.unpack_from(">I", blob, 4)[0]
+            struct_offset, strings_offset, reserve_offset = struct.unpack_from(">III", blob, 8)
+            version, last_compatible = struct.unpack_from(">II", blob, 20)
+            strings_size, struct_size = struct.unpack_from(">II", blob, 32)
+            if (
+                total_size < 40
+                or total_size > len(blob)
+                or version < 16
+                or last_compatible > version
+                or struct_offset % 4
+                or struct_offset < 40
+                or struct_size < 4
+                or struct_offset + struct_size > total_size
+                or strings_offset + strings_size > total_size
+                or reserve_offset % 8
+                or reserve_offset < 40
+                or reserve_offset + 16 > total_size
+                or struct.unpack_from(">I", blob, struct_offset)[0] != 1
+                or struct.unpack_from(">I", blob, struct_offset + struct_size - 4)[0] != 9
+            ):
+                raise AssertionError(f"{name} has an invalid FDT header or structure")
 
-        cmd_data = read_fat32_file(f, part_lba, rsvd, nfats, fatsz, spc, *entries[b"CMDLINE TXT"], max_cluster).decode(
-            "utf-8", errors="replace"
-        )
-        if "console=serial0,115200" not in cmd_data:
+        for name, blob in firmware_data.items():
+            expected = FIRMWARE_SHA256[name.lower()]
+            if hashlib.sha256(blob).hexdigest() != expected:
+                raise AssertionError(f"{name} firmware SHA-256 mismatch")
+
+        cfg_data = read_fat32_file(
+            f, part_lba, rsvd, nfats, fatsz, spc, *entries["CONFIG.TXT"], max_cluster
+        ).decode("utf-8", errors="replace")
+        config_directives = [
+            line.split("#", 1)[0].strip().lower() for line in cfg_data.splitlines()
+        ]
+        config_directives = [line for line in config_directives if line]
+        for directive in (
+            "arm_64bit=1",
+            "enable_uart=1",
+            "uart_2ndstage=1",
+            "kernel=kernel8.img",
+            "dtoverlay=disable-bt",
+        ):
+            if directive not in config_directives:
+                raise AssertionError(f"CONFIG.TXT missing required directive: {directive}")
+
+        allowed = {
+            "arm_64bit=1", "enable_uart=1", "uart_2ndstage=1", "kernel=kernel8.img",
+            "dtoverlay=disable-bt", "gpu_mem=64",
+        }
+        if len(set(config_directives)) != len(config_directives) or set(config_directives) - allowed:
+            raise AssertionError("CONFIG.TXT contains duplicate or unsupported directives")
+        if "gpu_mem=64" not in config_directives:
+            raise AssertionError("CONFIG.TXT missing required directive: gpu_mem=64")
+
+        cmd_data = read_fat32_file(
+            f, part_lba, rsvd, nfats, fatsz, spc, *entries["CMDLINE.TXT"], max_cluster
+        ).decode("utf-8", errors="replace")
+        if [token for token in cmd_data.split() if token.startswith("console=")] != ["console=serial0,115200"]:
             raise AssertionError("CMDLINE.TXT missing console=serial0,115200")
 
     print(
@@ -221,6 +371,9 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
         run_negative_self_tests()
         sys.exit(0)
-    target = sys.argv[1] if len(sys.argv) > 1 else "build/rpi4/nexos-rpi4-sd.img"
-    kref = sys.argv[2] if len(sys.argv) > 2 else None
-    verify_sd_image(target, kref)
+    if len(sys.argv) != 3:
+        raise SystemExit(
+            "Usage: verify_rpi4_sd.py IMAGE build/rpi4/kernel8.img "
+            "(or --self-test)"
+        )
+    verify_sd_image(sys.argv[1], sys.argv[2])

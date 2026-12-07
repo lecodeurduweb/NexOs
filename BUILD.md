@@ -7,7 +7,7 @@
    apt-get update
    apt-get install -y --no-install-recommends \
      qemu-system-arm lld llvm binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu \
-     make xz-utils device-tree-compiler ca-certificates curl
+     make xz-utils device-tree-compiler ca-certificates curl mtools python3
    ```
 2. **Chaîne Rust (`rustup`, cible `aarch64-unknown-none`)** :
    ```bash
@@ -38,7 +38,8 @@
 - **Générer l'image SD bootable MBR + FAT32 pour Raspberry Pi 4** :
   ```bash
   ./build.sh sd
-  # Produit : build/rpi4/nexos-rpi4-sd.img (32 MiB, NON TESTÉ SUR MATÉRIEL)
+  # Produit : build/rpi4/nexos-rpi4-sd.img (512 MiB par défaut, NON TESTÉ SUR MATÉRIEL)
+  # Le firmware officiel Raspberry Pi 1.20260915 est téléchargé et haché automatiquement.
   ```
 - **Profil debug (non optimisé)** :
   ```bash

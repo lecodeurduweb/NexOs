@@ -7,20 +7,30 @@ an MBR disk image (Partition 1 active, type 0x0C, 1 MiB aligned at LBA 2048).
 Optionally embeds the NexOS Control web bundle (flat files, 8.3 names) from a
 directory (e.g. build/control) so the Web Admin can serve it at /control/.
 
-Use --firmware-dir to add the four files needed for Raspberry Pi firmware boot.
+The pinned official Raspberry Pi firmware is fetched and verified automatically.
+Use --firmware-dir to supply a local firmware boot directory instead.
 Physical boot remains to be verified.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 import tempfile
+import urllib.request
 
+
+if __package__:
+    from .rpi4_firmware import FIRMWARE_BASE_URL, FIRMWARE_SHA256, FIRMWARE_VERSION
+    from .verify_rpi4_sd import verify_sd_image
+else:
+    from rpi4_firmware import FIRMWARE_BASE_URL, FIRMWARE_SHA256, FIRMWARE_VERSION
+    from verify_rpi4_sd import verify_sd_image
 
 README_FIRMWARE = b"""NexOS Raspberry Pi 4 (BCM2711) Boot Partition
 ==============================================
@@ -32,14 +42,9 @@ This FAT32 boot partition contains:
   - NexOS Control web bundle (index.html + js/css), served by the Web Admin
     at https://<pi-ip>/control/ (embedded fallback dashboard at /)
 
-REQUIRED PROPRIETARY FIRMWARE (NOT REDISTRIBUTED):
-To boot on a physical Raspberry Pi 4 Model B, copy the official Raspberry Pi
-Foundation firmware files from `raspberrypi/firmware/boot/` into the root of
-this partition:
-  - start4.elf
-  - fixup4.dat
-  - bcm2711-rpi-4-b.dtb
-  - overlays/disable-bt.dtbo
+The official Raspberry Pi firmware release 1.20260915 is included. The four
+boot files are fetched from the raspberrypi/firmware release tag and checked
+against pinned SHA-256 digests before image creation.
 
 STATUS: Build-verified & FAT32 structure-verified on host; NOT YET EXECUTED ON PHYSICAL PI 4 HARDWARE.
 """
@@ -65,6 +70,49 @@ def collect_control_files(control_dir: str | None) -> list[tuple[bytes, bytes]]:
         with open(p, "rb") as f:
             files.append((to_dos_name(name), f.read()))
     return files
+
+
+def resolve_firmware_dir(firmware_dir: Path | None) -> Path:
+    """Return a validated boot directory, downloading pinned files if needed."""
+    cache_dir = (
+        firmware_dir
+        if firmware_dir is not None
+        else Path(__file__).resolve().parents[1]
+        / "build"
+        / "cache"
+        / f"rpi-firmware-{FIRMWARE_VERSION}"
+    )
+    for name, expected_hash in FIRMWARE_SHA256.items():
+        target = cache_dir / name
+        if firmware_dir is not None:
+            if not target.is_file() or target.stat().st_size == 0:
+                raise ValueError(f"Missing or empty Raspberry Pi firmware file: {target}")
+            if hashlib.sha256(target.read_bytes()).hexdigest() != expected_hash:
+                raise ValueError(f"Local Raspberry Pi firmware integrity check failed for {name}")
+            continue
+        if target.is_file() and target.stat().st_size:
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+            if digest == expected_hash:
+                continue
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with urllib.request.urlopen(FIRMWARE_BASE_URL + name, timeout=30) as response:
+                payload = response.read()
+        except Exception as exc:
+            raise ValueError(f"Unable to fetch pinned Raspberry Pi firmware {name}: {exc}") from exc
+        digest = hashlib.sha256(payload).hexdigest()
+        if not payload or digest != expected_hash:
+            raise ValueError(
+                f"Raspberry Pi firmware integrity check failed for {name}: "
+                f"expected SHA-256 {expected_hash}, got {digest}"
+            )
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
+            temp.write(payload)
+            temporary_path = Path(temp.name)
+        os.replace(temporary_path, target)
+
+    return cache_dir
 
 
 def make_fat32_boot_partition(
@@ -188,14 +236,10 @@ def build_rpi4_sd_image(
     if len(kernel8_bytes) + control_bytes + 1024 * 1024 > part_sectors * 512:
         raise ValueError("kernel8.img + control bundle exceed the selected boot partition size")
 
-    firmware_files = ("start4.elf", "fixup4.dat", "bcm2711-rpi-4-b.dtb", "overlays/disable-bt.dtbo")
-    if firmware_dir is not None:
-        for name in firmware_files:
-            path = firmware_dir / name
-            if not path.is_file() or path.stat().st_size == 0:
-                raise ValueError(f"Missing or empty Raspberry Pi firmware file: {path}")
-        if not shutil.which("mcopy") or not shutil.which("mmd"):
-            raise ValueError("Install mtools to include Raspberry Pi firmware")
+    firmware_files = tuple(FIRMWARE_SHA256)
+    firmware_dir = resolve_firmware_dir(firmware_dir)
+    if not shutil.which("mcopy") or not shutil.which("mmd"):
+        raise ValueError("Install mtools to include Raspberry Pi firmware")
 
     mbr = bytearray(512)
     off = 446
@@ -209,8 +253,7 @@ def build_rpi4_sd_image(
         (b"KERNEL8 IMG", kernel8_bytes),
         (b"CONFIG  TXT", config_bytes),
         (b"CMDLINE TXT", cmdline_bytes),
-        (b"README  TXT", README_FIRMWARE if firmware_dir is None else
-         b"Raspberry Pi 4 firmware included. Physical boot still to verify.\n"),
+        (b"README  TXT", README_FIRMWARE),
     ]
     files.extend(control_files)
     fat = make_fat32_boot_partition(part_sectors, files)
@@ -224,14 +267,16 @@ def build_rpi4_sd_image(
             stream.seek(part_start * 512)
             stream.write(fat)
         del fat
-        if firmware_dir is not None:
-            volume = f"{image}@@{part_start * 512}"
-            subprocess.run(["mmd", "-i", volume, "::/overlays"], check=True)
-            for name in firmware_files:
-                subprocess.run(
-                    ["mcopy", "-i", volume, str((firmware_dir / name).resolve()), "::/" + name],
-                    check=True,
-                )
+        volume = f"{image}@@{part_start * 512}"
+        env = dict(os.environ, SOURCE_DATE_EPOCH="946684800", TZ="UTC")
+        subprocess.run(["mmd", "-i", volume, "::/overlays"], check=True, env=env)
+        for name in firmware_files:
+            subprocess.run(
+                ["mcopy", "-i", volume, str((firmware_dir / name).resolve()), "::/" + name],
+                check=True,
+                env=env,
+            )
+        verify_sd_image(str(image), kernel8_path)
         os.replace(image, output)
     print(
         f"Created RPi4 MBR+FAT32 SD image at {out_path} ({image_mib} MiB, "

@@ -165,7 +165,9 @@ pub struct DeviceTreeInfo {
     pub psci_hvc: bool,
     pub psci_cpu_on_id: u32,
     pub genet_base: Option<u64>,
+    pub genet_size: u64,
     pub genet_mac: Option<[u8; 6]>,
+    pub genet_phy_addr: Option<u8>,
     pub emmc2_base: Option<u64>,
     pub rng200_base: Option<u64>,
 }
@@ -191,7 +193,9 @@ impl DeviceTreeInfo {
             psci_hvc: false,
             psci_cpu_on_id: 0xC400_0003,
             genet_base: None,
+            genet_size: 0,
             genet_mac: None,
+            genet_phy_addr: None,
             emmc2_base: None,
             rng200_base: None,
         }
@@ -413,22 +417,30 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
     let mut enable_method_psci = false;
     let mut cpu_release_addr = 0u64;
     let mut local_mac: Option<[u8; 6]> = None;
+    let mut local_phandle: Option<u32> = None;
+    let mut local_phy_handle: Option<u32> = None;
     let mut node_disabled = false;
+    let mut genet_phy_handle: Option<u32> = None;
+    let mut phy_handles = [0u32; 16];
+    let mut phy_addresses = [0u8; 16];
+    let mut phy_count = 0usize;
 
-    let finalize_node = |info: &mut DeviceTreeInfo,
-                         stack: &[NodeFrame; MAX_DEPTH],
-                         depth: usize,
-                         node_name: &str,
-                         dev_type: &str,
-                         compat: &[u8],
-                         reg: &[u8],
-                         irq: &[u8],
-                         psci_hvc: bool,
-                         psci_cpu_on: Option<u32>,
-                         cpu_psci: bool,
-                         cpu_rel: u64,
-                         mac_opt: Option<[u8; 6]>,
-                         disabled: bool| {
+    let mut finalize_node = |info: &mut DeviceTreeInfo,
+                             stack: &[NodeFrame; MAX_DEPTH],
+                             depth: usize,
+                             node_name: &str,
+                             dev_type: &str,
+                             compat: &[u8],
+                             reg: &[u8],
+                             irq: &[u8],
+                             psci_hvc: bool,
+                             psci_cpu_on: Option<u32>,
+                             cpu_psci: bool,
+                             cpu_rel: u64,
+                             mac_opt: Option<[u8; 6]>,
+                             phandle: Option<u32>,
+                             phy_handle: Option<u32>,
+                             disabled: bool| {
         if depth < 2 {
             return;
         }
@@ -604,11 +616,26 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
 
         // BCM2711 GENET / EMMC2
         if compat_contains(compat, "brcm,bcm2711-genet-v5") {
-            if let Some((b, _)) = read_reg_pair(0) {
+            if let Some((b, size)) = read_reg_pair(0).filter(|&(base, size)| base != 0 && size >= 0x504c) {
                 info.genet_base = Some(b);
+                info.genet_size = size;
             }
+            genet_phy_handle = phy_handle;
             if mac_opt.is_some() {
                 info.genet_mac = mac_opt;
+            }
+        }
+        if (node_name.starts_with("ethernet-phy@")
+            || compat_contains(compat, "ethernet-phy-ieee802.3-c22")
+            || compat_contains(compat, "ethernet-phy-ieee802.3-c45"))
+            && phy_count < phy_handles.len()
+        {
+            if let (Some(handle), Some((address, _))) = (phandle, read_reg_pair(0)) {
+                if address <= 31 {
+                    phy_handles[phy_count] = handle;
+                    phy_addresses[phy_count] = address as u8;
+                    phy_count += 1;
+                }
             }
         }
         if compat_contains(compat, "brcm,bcm2711-emmc2") {
@@ -651,6 +678,8 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
                         enable_method_psci,
                         cpu_release_addr,
                         local_mac,
+                        local_phandle,
+                        local_phy_handle,
                         node_disabled,
                     );
                 }
@@ -683,6 +712,8 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
                 enable_method_psci = false;
                 cpu_release_addr = 0;
                 local_mac = None;
+                local_phandle = None;
+                local_phy_handle = None;
                 node_disabled = false;
                 active_node_finalized = false;
             }
@@ -704,6 +735,8 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
                         enable_method_psci,
                         cpu_release_addr,
                         local_mac,
+                        local_phandle,
+                        local_phy_handle,
                         node_disabled,
                     );
                     active_node_finalized = true;
@@ -824,6 +857,12 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
                                 local_mac = Some(m);
                             }
                         }
+                        "phandle" | "linux,phandle" => {
+                            local_phandle = read_be32(val, 0);
+                        }
+                        "phy-handle" => {
+                            local_phy_handle = read_be32(val, 0);
+                        }
                         "status" => {
                             let st = cstr_from_bytes(val);
                             if st != "okay" && st != "ok" {
@@ -837,6 +876,15 @@ pub fn parse(dtb_phys_addr: usize) -> Result<DeviceTreeInfo, &'static str> {
             FDT_NOP => {}
             FDT_END => break,
             _ => return Err("Unknown FDT token encountered"),
+        }
+    }
+
+    if let Some(handle) = genet_phy_handle {
+        for i in 0..phy_count {
+            if phy_handles[i] == handle {
+                info.genet_phy_addr = Some(phy_addresses[i]);
+                break;
+            }
         }
     }
 
