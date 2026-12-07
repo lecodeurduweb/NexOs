@@ -55,6 +55,10 @@ const INT_DATA_DONE: u32 = 1 << 1;
 const INT_WRITE_RDY: u32 = 1 << 4;
 const INT_READ_RDY: u32 = 1 << 5;
 const INT_ERR: u32 = 1 << 15;
+const INT_ERROR_DETAIL: u32 = 0xFFFF_0000;
+const INT_COMMAND_ERRORS: u32 = (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19);
+const INT_DATA_ERRORS: u32 = (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25);
+const INT_ERROR_MASK: u32 = INT_ERR | INT_ERROR_DETAIL;
 
 pub trait EmmcBus: Send {
     fn read_reg(&self, off: usize) -> u32;
@@ -120,6 +124,31 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
         self.bus.write_reg(off, val)
     }
 
+    /// Clear stale command/data status and wait for both inhibit bits to clear.
+    /// Recovery is bounded: a stuck controller returns an error rather than hanging.
+    fn recover_data_path(&mut self) -> Result<(), BlockError> {
+        self.write_reg(EMMC_INTERRUPT, 0xFFFF_FFFF);
+        let mut timeout = 1_000_000u32;
+        while self.read_reg(EMMC_STATUS) & 0x3 != 0 {
+            if timeout == 0 {
+                return Err(BlockError::NotReady);
+            }
+            timeout -= 1;
+            core::hint::spin_loop();
+        }
+        Ok(())
+    }
+
+    fn check_error_status(&mut self) -> Result<(), BlockError> {
+        let status = self.read_reg(EMMC_INTERRUPT);
+        if status & INT_ERROR_MASK != 0 {
+            // W1C: acknowledge only the observed error bits, not unrelated status.
+            self.write_reg(EMMC_INTERRUPT, status & INT_ERROR_MASK);
+            return Err(BlockError::IoError);
+        }
+        Ok(())
+    }
+
     fn send_cmd(&mut self, cmd: u32, arg: u32) -> Result<u32, BlockError> {
         let mut timeout = 1_000_000u32;
         let busy_response = (cmd & (3 << 16)) == (3 << 16);
@@ -142,8 +171,8 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
         timeout = 1_000_000;
         loop {
             let irpt = self.read_reg(EMMC_INTERRUPT);
-            if (irpt & INT_ERR) != 0 {
-                self.write_reg(EMMC_INTERRUPT, 0xFFFF_FFFF);
+            if (irpt & INT_ERROR_MASK) != 0 {
+                self.write_reg(EMMC_INTERRUPT, irpt & INT_ERROR_MASK);
                 return Err(BlockError::IoError);
             }
             if (irpt & INT_CMD_DONE) != 0 {
@@ -166,8 +195,8 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
         let mut timeout = 2_000_000u32;
         loop {
             let irpt = self.read_reg(EMMC_INTERRUPT);
-            if (irpt & INT_ERR) != 0 {
-                self.write_reg(EMMC_INTERRUPT, 0xFFFF_FFFF);
+            if (irpt & INT_ERROR_MASK) != 0 {
+                self.write_reg(EMMC_INTERRUPT, irpt & INT_ERROR_MASK);
                 return Err(BlockError::IoError);
             }
             if (irpt & bit) != 0 {
@@ -294,6 +323,37 @@ impl<B: EmmcBus> Bcm2711Emmc2Generic<B> {
         self.initialized = true;
         Ok(())
     }
+
+    fn validate_request(&self, lba: u64, len: usize) -> Result<u64, BlockError> {
+        if len == 0 || len % 512 != 0 {
+            return Err(BlockError::InvalidSize);
+        }
+        let sectors = (len / 512) as u64;
+        let end = lba.checked_add(sectors).ok_or(BlockError::OutOfBounds)?;
+        if self.sectors == 0 || end > self.sectors {
+            return Err(BlockError::OutOfBounds);
+        }
+        // SDHCI ARG1 is only 32 bits: prevent truncation of high LBAs and
+        // byte-address multiplication overflow on SDSC cards.
+        let last_lba = end - 1;
+        if self.sdhc {
+            if last_lba > u32::MAX as u64 {
+                return Err(BlockError::OutOfBounds);
+            }
+        } else if last_lba > (u32::MAX as u64 / 512) {
+            return Err(BlockError::OutOfBounds);
+        }
+        Ok(sectors)
+    }
+
+    fn command_address(&self, lba: u64) -> Result<u32, BlockError> {
+        if self.sdhc {
+            u32::try_from(lba).map_err(|_| BlockError::OutOfBounds)
+        } else {
+            let byte_address = lba.checked_mul(512).ok_or(BlockError::OutOfBounds)?;
+            u32::try_from(byte_address).map_err(|_| BlockError::OutOfBounds)
+        }
+    }
 }
 
 impl<B: EmmcBus> BlockDevice for Bcm2711Emmc2Generic<B> {
@@ -310,22 +370,12 @@ impl<B: EmmcBus> BlockDevice for Bcm2711Emmc2Generic<B> {
         if !self.initialized {
             return Err(BlockError::NotReady);
         }
-        if buf.is_empty() || buf.len() % 512 != 0 {
-            return Err(BlockError::InvalidSize);
-        }
-        let secs = (buf.len() / 512) as u64;
-        if self.sectors > 0 && lba.checked_add(secs).ok_or(BlockError::OutOfBounds)? > self.sectors
-        {
-            return Err(BlockError::OutOfBounds);
-        }
+        let secs = self.validate_request(lba, buf.len())?;
 
         for s in 0..secs {
             let cur_lba = lba + s;
-            let addr = if self.sdhc {
-                cur_lba as u32
-            } else {
-                (cur_lba as u32).saturating_mul(512)
-            };
+            let addr = self.command_address(cur_lba)?;
+            self.recover_data_path()?;
             self.write_reg(EMMC_BLKSIZECNT, (1 << 16) | 512);
             self.send_cmd(CMD_READ_SINGLE, addr)?;
             self.wait_int(INT_READ_RDY)?;
@@ -342,22 +392,12 @@ impl<B: EmmcBus> BlockDevice for Bcm2711Emmc2Generic<B> {
         if !self.initialized {
             return Err(BlockError::NotReady);
         }
-        if buf.is_empty() || buf.len() % 512 != 0 {
-            return Err(BlockError::InvalidSize);
-        }
-        let secs = (buf.len() / 512) as u64;
-        if self.sectors > 0 && lba.checked_add(secs).ok_or(BlockError::OutOfBounds)? > self.sectors
-        {
-            return Err(BlockError::OutOfBounds);
-        }
+        let secs = self.validate_request(lba, buf.len())?;
 
         for s in 0..secs {
             let cur_lba = lba + s;
-            let addr = if self.sdhc {
-                cur_lba as u32
-            } else {
-                (cur_lba as u32).saturating_mul(512)
-            };
+            let addr = self.command_address(cur_lba)?;
+            self.recover_data_path()?;
             self.write_reg(EMMC_BLKSIZECNT, (1 << 16) | 512);
             self.send_cmd(CMD_WRITE_SINGLE, addr)?;
             self.wait_int(INT_WRITE_RDY)?;
@@ -537,7 +577,16 @@ pub fn self_test_mock() -> Result<u64, BlockError> {
         return Err(BlockError::IoError);
     }
 
-    // Inject INT_ERR and verify IoError propagation + subsequent recovery read
+    // Test zero-size, alignment, and range handling before touching hardware.
+    if dev.read_blocks(0, &mut []) != Err(BlockError::InvalidSize)
+        || dev.write_blocks(0, &[0; 511]) != Err(BlockError::InvalidSize)
+        || dev.read_blocks(u64::MAX, &mut rb) != Err(BlockError::OutOfBounds)
+        || dev.read_blocks(4096, &mut rb) != Err(BlockError::OutOfBounds)
+    {
+        return Err(BlockError::IoError);
+    }
+
+    // Inject a command error and verify it is acknowledged and a subsequent read recovers.
     dev.bus.state.borrow_mut().inject_err_next = true;
     if dev.read_blocks(5, &mut rb) != Err(BlockError::IoError) {
         return Err(BlockError::IoError);
