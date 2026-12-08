@@ -124,10 +124,13 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     String::from(&text[..end])
 }
 
+const PORTING_MISSION: &str = "Help port Linux applications to bare-metal NexOS. Work app by app. Identify dependencies and licenses, propose native changes and tests for GitHub, and report only verified results.";
+
 fn build_chat_prompt(turns: &[ChatTurn], prompt: &str, chatml: bool) -> String {
     if chatml {
-        let mut context = String::from(
-            "<|im_start|>system\nYou are NexOS, a helpful assistant.<|im_end|>\n",
+        let mut context = format!(
+            "<|im_start|>system\nYou are NexOS, a helpful assistant. {}<|im_end|>\n",
+            PORTING_MISSION
         );
         let current_turn = format!(
             "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
@@ -180,6 +183,10 @@ fn chat_prompt_self_test() -> Result<(), &'static str> {
     let system = prompt
         .find("<|im_start|>system")
         .ok_or("Missing ChatML system message")?;
+    let system_end = prompt.find("<|im_end|>").ok_or("Missing system message end")?;
+    if !prompt[..system_end].contains(PORTING_MISSION) {
+        return Err("Missing application porting mission in system message");
+    }
     let previous_user = prompt
         .find("earlier question")
         .ok_or("Missing previous ChatML user turn")?;
@@ -367,6 +374,7 @@ pub fn init() {
         st.neon_verified = true;
     }
     AI_READY.store(true, Ordering::Release);
+    klog!(LogLevel::Info, "ai", "Porting mission registered for ChatML models");
 
     // Stat first so boot does not copy the whole model just to check whether it exists.
     if vfs::is_disk_mounted() {
