@@ -59,6 +59,19 @@ def make_fat32_partition(num_sectors: int) -> bytearray:
         (b"BAD     GGF", build_bad_gguf_stub()),
     ]
 
+    for path in sys.argv[2:] if __name__ == "__main__" else ():
+        stem, ext = os.path.splitext(os.path.basename(path).upper())
+        if not (ext == ".NXF" and stem.isascii() and stem.isalnum() and 1 <= len(stem) <= 8):
+            raise ValueError("Expected NAME.NXF (1-8 letters or digits)")
+        name = stem.ljust(8).encode() + b"NXF"
+        if len(files) >= 127 or any(key == name for key, _ in files):
+            raise ValueError("Duplicate or too many workflows")
+        with open(path, "rb") as stream:
+            data = stream.read(4096)
+        if len(data) >= 4096 or not data.startswith(b"NXF1"):
+            raise ValueError("Invalid NXF file")
+        files.append((name, data))
+
     fat_bytes = bytearray(fat_size_sectors * 512)
     struct.pack_into("<I", fat_bytes, 0, 0x0FFFFFF8)
     struct.pack_into("<I", fat_bytes, 4, 0x0FFFFFFF)

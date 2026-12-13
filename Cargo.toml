@@ -25,3 +25,6 @@ panic = "abort"
 opt-level = 2
 lto = true
 codegen-units = 1
+
+[dependencies]
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa"] }

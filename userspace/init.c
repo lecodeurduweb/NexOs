@@ -33,6 +33,7 @@
 #define SYS_POWER        28
 #define SYS_AI_CMD       29
 #define SYS_SECURITY     30
+#define SYS_STORE_NEXT   31
 
 extern long nexos_syscall(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2);
 extern long nexos_syscall4(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
@@ -97,11 +98,15 @@ static void print_sysinfo(void) {
     }
 }
 
+#include "n8n.h"
+
 static void run_command(const char *cmd) {
     if (cmd[0] == 0) {
         return;
     } else if (u_strcmp(cmd, "help") == 0) {
         u_puts("NexOS EL0 Shell commands:\n");
+        u_puts("  n8n every <seconds> <path> | n8n stop - periodic workflow\n");
+        u_puts("  n8n [path]         - run embedded or disk workflow\n");
         u_puts("  help               - show this help\n");
         u_puts("  uname              - print OS & privilege level\n");
         u_puts("  pid                - print current EL0 task ID\n");
@@ -329,6 +334,10 @@ static void run_command(const char *cmd) {
         } else {
             u_puts("ai command unavailable/failed\n");
         }
+    } else if (u_strcmp(cmd, "n8n") == 0) {
+        nx_command("");
+    } else if (!u_strncmp(cmd, "n8n ", 4)) {
+        nx_command(cmd + 4);
     } else if (u_strcmp(cmd, "users") == 0) {
         char out[1024];
         long n = nexos_syscall(SYS_SECURITY, 2, (uint64_t)(uintptr_t)out, sizeof(out) - 1);
@@ -422,10 +431,34 @@ int user_main(uint64_t mode) {
     print_sysinfo();
     u_puts("nexos# ");
 
+    char scheduled[128];
+    uint64_t interval = 0, due = 0;
     char line[128];
     size_t len = 0;
 
     for (;;) {
+        if (!len) {
+            long job = nexos_syscall(SYS_STORE_NEXT,0,0,0);
+            if (job > 0 && job <= 999999) {
+                char app[] = "/disk/NX000000.NXF";
+                for (int i=13; i>=8; --i) {
+                    app[i] = '0' + job % 10;
+                    job /= 10;
+                }
+                u_puts("\nStore: "); u_puts(app); u_puts("\n");
+                nx_command(app);
+                u_puts("nexos# ");
+            }
+        }
+        if (interval && !len) {
+            uint64_t now = nexos_syscall(SYS_UPTIME_MS, 0, 0, 0);
+            if (now >= due) {
+                due = now + interval;
+                u_puts("\n");
+                nx_command(scheduled);
+                u_puts("nexos# ");
+            }
+        }
         char ch = 0;
         long r = nexos_syscall(SYS_READ, 0, (uint64_t)(uintptr_t)&ch, 1);
         if (r <= 0) {
@@ -439,7 +472,28 @@ int user_main(uint64_t mode) {
                 u_puts("[EL0-shell] Exiting.\n");
                 return 0;
             }
-            run_command(line);
+            if (!u_strcmp(line, "n8n stop")) {
+                interval = 0;
+                u_puts("Timer stopped\n");
+            } else if (!u_strncmp(line, "n8n every ", 10)) {
+                const char *arg = line + 10;
+                unsigned seconds = 0;
+                while (*arg >= '0' && *arg <= '9' && seconds <= 86400)
+                    seconds = seconds * 10 + (*arg++ - '0');
+                if (!seconds || seconds > 86400 || *arg != ' ' ||
+                    (u_strncmp(arg+1, "/disk/", 6) && u_strncmp(arg+1, "/ram/", 5))) {
+                    u_puts("Usage: n8n every 1..86400 /disk/FLOW.NXF\n");
+                } else {
+                    arg++;
+                    for (size_t i = 0; ; i++) {
+                        scheduled[i] = arg[i];
+                        if (!arg[i]) break;
+                    }
+                    interval = seconds * 1000ULL;
+                    due = nexos_syscall(SYS_UPTIME_MS, 0, 0, 0) + interval;
+                    u_puts("Timer armed\n");
+                }
+            } else run_command(line);
             len = 0;
             u_puts("nexos# ");
         } else if ((ch == 0x7f || ch == '\b') && len > 0) {

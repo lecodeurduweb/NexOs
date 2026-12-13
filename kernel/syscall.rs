@@ -47,6 +47,7 @@ pub const SYS_DEV_LIST: u64 = 27;
 pub const SYS_POWER: u64 = 28;
 pub const SYS_AI_CMD: u64 = 29;
 pub const SYS_SECURITY: u64 = 30;
+pub const SYS_STORE_NEXT: u64 = 31;
 
 const EAGAIN: i64 = -11;
 const EACCES: i64 = -13;
@@ -763,6 +764,10 @@ pub fn handle_syscall(frame: &mut TrapFrame) -> usize {
                     frame.x[0] = EINVAL as u64;
                 }
             }
+            tf_ptr
+        }
+        SYS_STORE_NEXT => {
+            frame.x[0] = crate::web_admin::store::take_job() as u64;
             tf_ptr
         }
         SYS_SECURITY => {

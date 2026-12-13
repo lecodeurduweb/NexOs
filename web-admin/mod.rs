@@ -3,6 +3,7 @@
 //! Exposes live kernel telemetry, scheduler tasks, VFS storage, network stats,
 //! RBAC user management, service lifecycle control, and AI Core control endpoints.
 
+pub mod store;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -51,7 +52,7 @@ fn web_admin_worker(_: usize) -> ! {
         klog!(
             LogLevel::Info,
             "web",
-            "HTTPS TLS 1.3 Admin server listening on TCP :443 (TLS_CHACHA20_POLY1305_SHA256 / Ed25519)"
+            "HTTPS TLS 1.3 Admin server listening on TCP :443 (TLS_CHACHA20_POLY1305_SHA256 / Ed25519 or P-256)"
         );
     }
 
@@ -226,7 +227,7 @@ fn handle_https_connection(sock: usize) {
                 }
                 if let Ok(hdr_str) = core::str::from_utf8(&req_buf[..pos]) {
                     if let Ok(cl) = parse_content_length(hdr_str) {
-                        if pos + 4 + cl <= req_buf.len() {
+                        if cl <= req_buf.len().saturating_sub(pos + 4) {
                             break;
                         }
                     } else {
@@ -239,7 +240,7 @@ fn handle_https_connection(sock: usize) {
         } else if let Some(pos) = hdr_end {
             if let Ok(hdr_str) = core::str::from_utf8(&req_buf[..pos]) {
                 if let Ok(cl) = parse_content_length(hdr_str) {
-                    if pos + 4 + cl <= req_buf.len() {
+                    if cl <= req_buf.len().saturating_sub(pos + 4) {
                         break;
                     }
                 }
@@ -381,7 +382,7 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
             auth_header = Some(v.trim());
         } else if k.eq_ignore_ascii_case("content-length") {
             match v.trim().parse::<usize>() {
-                Ok(len) if len <= 2048 => {}
+                Ok(len) if len <= 2048 || (is_tls && path == "/api/v1/store/install" && len < 4096) => {}
                 Ok(_) => {
                     return http_response(
                         "413 Payload Too Large",
@@ -406,6 +407,9 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
 
     // Public bootstrap & UI routes (zero kernel telemetry exposed without authentication)
     match (method, path) {
+        ("GET", "/store.js") => {
+            return http_response("200 OK", "application/javascript; charset=utf-8", None, include_bytes!("store.js"));
+        }
         ("GET", "/") => {
             return http_response("200 OK", "text/html; charset=utf-8", None, DASHBOARD_HTML);
         }
@@ -534,6 +538,12 @@ fn dispatch_http_request(hdr_str: &str, body_bytes: &[u8], is_tls: bool) -> Vec<
 
     match (method, path) {
         // --------------------------------------------------------------------
+        (_, "/api/v1/store" | "/api/v1/store/install" | "/api/v1/store/remove" | "/api/v1/store/run") => {
+            if parse_content_length(hdr_str) != Ok(body_bytes.len()) {
+                return http_response("400 Bad Request","application/json",None,br#"{"error":"length"}"#);
+            }
+            store::dispatch(&session, is_tls, method, path, query, body_bytes)
+        }
         // Legacy / Stage 13 Endpoints (preserved verbatim for backward compat)
         // --------------------------------------------------------------------
         ("POST", "/api/login") => {
@@ -1282,6 +1292,7 @@ pre{background:#090d12;border:1px solid var(--bd);border-radius:6px;padding:10px
     <div class="grid" id="kpis"></div>
     <div class="tabs">
       <button class="tab active" onclick="showTab('svc',this)">Services</button>
+      <button class="tab" onclick="showTab('store',this)">Store</button>
       <button class="tab" onclick="showTab('tasks',this)">Tasks</button>
       <button class="tab" onclick="showTab('vfs',this)">Storage &amp; Files</button>
       <button class="tab" onclick="showTab('net',this)">Network</button>
@@ -1290,6 +1301,13 @@ pre{background:#090d12;border:1px solid var(--bd);border-radius:6px;padding:10px
       <button class="tab" onclick="showTab('logs',this)">Kernel Logs</button>
     </div>
 
+    <div id="tab-store" class="card hide">
+      <div class="top"><div><div class="brand">NexOS Store</div>
+      <div class="sub">lecodeurduweb/app-NexOs &middot; Workflows NXF1</div></div>
+      <button onclick="loadStore()">Actualiser</button></div>
+      <p id="store-msg" role="status"></p><div id="store-apps" class="grid"></div>
+      <div class="sub">Les r&eacute;sultats des applications apparaissent sur la console UART.</div>
+    </div>
     <div id="tab-svc" class="card">
       <table><thead><tr><th>Service</th><th>State</th><th>PID</th><th>Restarts</th><th>Description</th><th>Actions</th></tr></thead><tbody id="svc-body"></tbody></table>
     </div>
@@ -1358,7 +1376,8 @@ function showDash(){
 }
 function showTab(t,btn){
   curTab=t;document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));btn.classList.add('active');
-  ['svc','tasks','vfs','net','ai','users','logs'].forEach(id=>document.getElementById('tab-'+id).classList.toggle('hide',id!==t));
+  ['svc','store','tasks','vfs','net','ai','users','logs'].forEach(id=>document.getElementById('tab-'+id).classList.toggle('hide',id!==t));
+  if(t==='store') loadStore();
   refreshAll();
 }
 async function refreshAll(){
@@ -1410,6 +1429,6 @@ async function createUser(){
 async function delUser(u){await api('/api/v1/users?user='+encodeURIComponent(u),{method:'DELETE'});refreshAll();}
 init();
 </script>
-</body>
+<script src="/store.js"></script></body>
 </html>
 "#;

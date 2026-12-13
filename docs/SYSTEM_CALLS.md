@@ -4,7 +4,7 @@ Les tâches userspace s'exécutent en **EL0** dans leur propre espace d'adressag
 
 Tout pointeur utilisateur est vérifié par instruction matérielle `AT S1E0R` / `AT S1E0W` avant lecture/écriture noyau ; les pointeurs invalides ou hors plage renvoient `-14` (`EFAULT`).
 
-## Table Complète des Appels Système (`0..29`)
+## Table Complète des Appels Système (`0..31`)
 
 | Numéro | Nom | Arguments (`a0..a4`) | Retour / Effet |
 |---|---|---|---|
@@ -38,3 +38,5 @@ Tout pointeur utilisateur est vérifié par instruction matérielle `AT S1E0R` /
 | `27` | `SYS_DEV_LIST` | `out_buf`, `out_len` | Liste DTB, GICv2, VirtIO, BCM2711, NIC et VFS |
 | `28` | `SYS_POWER` | `op (0=off, 1=reset)` | Éteint ou redémarre le système via PSCI |
 | `29` | `SYS_AI_CMD` | `op (0..4)`, `arg`, `alen`, `out`, `out_cap` | Pilote `ai_core` (`0=status, 1=load, 2=ask, 3=bench, 4=unload`) |
+| `30` | `SYS_SECURITY` | `op`, arguments selon opération | État, provisionnement initial et liste des comptes |
+| `31` | `SYS_STORE_NEXT` | — | Retire le prochain numéro d’application du Store ou renvoie zéro si la file est vide |
